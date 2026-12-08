@@ -26,6 +26,11 @@ one folder per book**, ready for Android players (Smart AudioBook Player, Voice)
 
 `inspect_m4b.py <file-or-folder>` prints duration, format, tags and chapters of finished books.
 
+`validate.py [--content] [--decode] [--worker NAME]` independently re-checks every finished book: structure,
+chapters, tags, cover, folder; `--content` finds 3-second samples of the first/middle/last ORIGINAL source file
+in the book at their expected positions (normalised cross-correlation, proves right audio / right order /
+chapter alignment); `--decode` decodes every book completely. Report: `WORK/validate_report.csv`.
+
 All paths live in [`config.py`](config.py) (override with `ABW_SOURCES`, `ABW_LIBRARY`, `ABW_WORK`).
 
 ## Grouping (`group.py`)
