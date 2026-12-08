@@ -35,12 +35,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 
-from config import TMP, PLAN, BUILD_DB, LIBRARY
+from config import TMP, PLAN, BUILD_DB, LIBRARY, WORK
 
-NO_CONSOLE_WINDOW = 0x08000000
+NO_CONSOLE_WINDOW = 0x08000000 if os.name == "nt" else 0    # Windows-only flag (worker.py also runs on macOS/Linux)
 COPYABLE_EXTENSIONS = {".m4b", ".m4a", ".mp4", ".aac"}
 DURATION_TOLERANCE = 0.005        # output may differ from the decoded source by 0.5% (min 3 s)
 READ_CHUNK = 1 << 20              # 1 MiB of PCM per pipe read
+STOP_FILE = os.path.join(WORK, "STOP")   # create this file to stop starting new books (running ones finish)
 
 
 # ================================================================ small helpers
@@ -105,6 +106,41 @@ def set_state(book_id, status, out=None, info=None):
                     (book_id, status, out, json.dumps(info, ensure_ascii=False) if info is not None else None, time.time()))
         con.commit()
         con.close()
+
+
+def claim(book_id, worker, allow_failed=False, allow_done=False):
+    """Atomically mark a book 'running' for this worker. Returns False if it is already done, failed
+    (unless allowed) or being built by someone else - so local and remote workers never build the same book."""
+    with state_lock:
+        con = sqlite3.connect(BUILD_DB, timeout=60, isolation_level=None)
+        try:
+            con.execute("BEGIN IMMEDIATE")              # lock the db for the read-then-write
+            row = con.execute("SELECT status FROM builds WHERE id = ?", (book_id,)).fetchone()
+            status = row[0] if row else None
+            taken = (status == "running"
+                     or (status == "done" and not allow_done)
+                     or (status == "failed" and not allow_failed))
+            if not taken:
+                con.execute("INSERT OR REPLACE INTO builds VALUES(?,?,?,?,?)",
+                            (book_id, "running", None, json.dumps({"worker": worker}), time.time()))
+            con.execute("COMMIT")
+            return not taken
+        finally:
+            con.close()
+
+
+def release_claims(worker_prefix):
+    """Forget 'running' marks left behind by a stopped run of this worker (the books become pending again).
+    Only state rows are removed - no files. Rows without a worker name come from the old local build."""
+    with state_lock:
+        con = open_state_db()
+        rows = con.execute("SELECT id, info FROM builds WHERE status = 'running'").fetchall()
+        released = [book_id for book_id, info in rows
+                    if (json.loads(info).get("worker", "") if info else "local").startswith(worker_prefix)]
+        con.executemany("DELETE FROM builds WHERE id = ? AND status = 'running'", [(i,) for i in released])
+        con.commit()
+        con.close()
+    return released
 
 
 # ================================================================ chapters
@@ -368,10 +404,9 @@ def deliver(m4b_path, cover, item, log):
 
 # ================================================================ one book
 
-def build(item):
-    workdir = os.path.join(TMP, item["id"])
-    remove_temp_dir(workdir)                    # leftovers from an earlier failed attempt
-    os.makedirs(workdir)
+def make_book(item, workdir):
+    """Make and verify the finished .m4b inside workdir (nothing is delivered here).
+    Returns (book_path, cover_path_or_None, info). Used by build() and by worker.py on other computers."""
     log = []
     files = item["files"]
 
@@ -379,7 +414,8 @@ def build(item):
     for f, p in zip(files, probes):
         if not audio_stream(p):
             raise RuntimeError(f"unreadable / no audio: {f}")
-    names = chapter_names_from_tags(probes) or [chapter_name_from_filename(f, i + 1) for i, f in enumerate(files)]
+    original_names = item.get("source_names") or files          # workers store sources under short names
+    names = chapter_names_from_tags(probes) or [chapter_name_from_filename(f, i + 1) for i, f in enumerate(original_names)]
 
     audio = os.path.join(workdir, "audio.m4a")
     if can_remux(files, probes) and not item.get("force_encode"):
@@ -403,10 +439,18 @@ def build(item):
     cover = prepare_cover(item, files, probes, workdir)
     write_tags(book, item["meta"], cover)
     actual_seconds, chapter_count = verify(book, expected_seconds, len(chapters))
-    destination = deliver(book, cover, item, log)
-
     info = dict(mode=mode, settings=settings, duration=round(actual_seconds, 1), expected=round(expected_seconds, 1),
-                chapters=chapter_count, files=len(files), size=os.path.getsize(destination), cover=bool(cover), log=log)
+                chapters=chapter_count, files=len(files), size=os.path.getsize(book), cover=bool(cover), log=log)
+    return book, cover, info
+
+
+def build(item, worker="local"):
+    workdir = os.path.join(TMP, item["id"])
+    remove_temp_dir(workdir)                    # leftovers from an earlier failed attempt
+    os.makedirs(workdir)
+    book, cover, info = make_book(item, workdir)
+    destination = deliver(book, cover, item, info["log"])
+    info["worker"] = worker
     remove_temp_dir(workdir)
     return destination, info
 
@@ -426,6 +470,11 @@ def main():
 
     with open(args.plan, encoding="utf-8") as fh:
         plan = json.load(fh)
+    released = release_claims("local")          # 'running' marks left by an earlier, stopped local run
+    if released:
+        print(f"{len(released)} unfinished book(s) from the previous local run will be rebuilt", flush=True)
+    if os.path.exists(STOP_FILE):
+        print(f"note: {STOP_FILE} exists - delete it, otherwise no book will start", flush=True)
     con = open_state_db()
     status = dict(con.execute("SELECT id, status FROM builds"))
     con.close()
@@ -433,7 +482,8 @@ def main():
     todo = [p for p in plan
             if (not args.only or p["id"] in args.only)
             and (args.force or status.get(p["id"]) != "done")
-            and (args.retry_failed or args.only or status.get(p["id"]) != "failed")]
+            and (args.retry_failed or args.only or status.get(p["id"]) != "failed")
+            and status.get(p["id"]) != "running"]
     if args.sample:
         step = max(1, len(todo) // args.sample)
         todo = todo[::step][:args.sample]
@@ -442,21 +492,32 @@ def main():
         todo = todo[:args.limit]
     print(f"building {len(todo)} books with {args.workers} workers", flush=True)
 
+    worker = "local"
+    allow_failed = bool(args.retry_failed or args.only)
+
     def build_one(item):
+        if os.path.exists(STOP_FILE):
+            return item, "not started", "stop file present"
+        if not claim(item["id"], worker, allow_failed=allow_failed, allow_done=args.force):
+            return item, "skipped", "already done or being built by another computer"
         try:
-            set_state(item["id"], "running")
-            destination, info = build(item)
+            destination, info = build(item, worker)
             set_state(item["id"], "done", destination, info)
             return item, "done", info["mode"]
         except Exception as ex:
-            set_state(item["id"], "failed", None, dict(error=str(ex)[:3000], traceback=traceback.format_exc()[-2000:]))
+            set_state(item["id"], "failed", None, dict(error=str(ex)[:3000], traceback=traceback.format_exc()[-2000:],
+                                                       worker=worker))
             return item, "failed", str(ex)[:300]
 
     started = time.time()
     with ThreadPoolExecutor(args.workers) as pool:
         for n, future in enumerate(as_completed([pool.submit(build_one, p) for p in todo]), 1):
             item, outcome, detail = future.result()
-            print(f"[{n}/{len(todo)} {int(time.time() - started)}s] {outcome.upper()} {item['out_name']} :: {detail}", flush=True)
+            if outcome in ("done", "failed"):
+                print(f"[{n}/{len(todo)} {int(time.time() - started)}s] {outcome.upper()} {item['out_name']} :: {detail}",
+                      flush=True)
+    if os.path.exists(STOP_FILE):
+        print("stopped because of the stop file (finished books are kept; run again to continue)", flush=True)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,15 @@ def main():
     for s in ("done", "failed", "running", "pending"):
         print(f"  {s:8}: {status.get(s, 0)}")
     print(f"Audio built   : {built_hours:,.0f} hours")
+
+    # ---- which computer did what (remote workers: see server.py / worker.py)
+    by_computer = collections.defaultdict(collections.Counter)
+    for item in plan:
+        entry = state.get(item["id"])
+        if entry and entry["status"] in ("done", "running", "failed"):
+            computer = (entry["info"].get("worker") or "local").split("/")[0].replace("remote:", "")
+            by_computer[computer][entry["status"]] += 1
+    print("By computer   : " + "; ".join(f"{c} {dict(n)}" for c, n in sorted(by_computer.items())))
     print(f"Built files missing from disk: {len(missing)}")
     for m in missing[:20]:
         print(f"   {m}")

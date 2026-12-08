@@ -58,6 +58,28 @@ Manual decisions go in `overrides.json` (format in the `plan.py` docstring).
   chapter count matches, no chapter is untitled; any undecodable source file fails the book.
 - Delivered as `<file>.partial`, renamed when complete.
 
+## Other computers as workers (`server.py` + `worker.py`)
+
+Encoding is CPU-bound, so other machines on the tailnet can take books:
+
+- `server.py` runs on the PC with the sources/library. It hands out MP3/OGG books smallest-first
+  (this PC's `build.py` works biggest-first), serves only the claimed book's own source files, and accepts
+  the finished upload. Before delivery it re-checks the book (AAC, chapters, titles, duration vs. what the
+  worker decoded and vs. the source length) and then uses the same `deliver()` as local builds.
+- `worker.py` runs anywhere with Python, ffmpeg and mutagen. It downloads `build.py`/`config.py` from the
+  server at start (identical conversion code everywhere), builds with low CPU priority and uploads.
+- Claims live in `build_state.db` (`claim()` is atomic), so local and remote never build the same book.
+  Remote claims without a heartbeat for 30 min, or from a worker that restarts, go back to the queue.
+- Access needs the token in `WORK/remote_token.txt`.
+- Stop gracefully: create `WORK/STOP` (local build) or `<worker work dir>/STOP` (worker); running books finish.
+
+```
+# on the server PC
+python server.py
+# on a worker
+python worker.py --server http://100.123.110.40:8765 --token <token> [--threads N]
+```
+
 ## Tags written
 
 | Field | MP4 atom |
