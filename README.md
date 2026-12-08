@@ -1,34 +1,62 @@
 # audiobook-library-builder
 
 Consolidates several messy audiobook folders (MP3 chapter dumps, multi-disc rips, Readarr pulls,
-mixed M4B/M4A) into one clean library: **one tagged, chaptered `.m4b` per book, one folder per book**,
-ready for Android players (Smart AudioBook Player, Voice) and Audiobookshelf/Plex.
+Audible downloads, mixed M4B/M4A) into one clean library: **one tagged, chaptered `.m4b` per book,
+one folder per book**, ready for Android players (Smart AudioBook Player, Voice) and Audiobookshelf/Plex.
 
-Sources are **read-only**: nothing is ever moved, renamed or deleted in the source folders.
+## Safety rules
+
+- Source folders are **only read** — nothing in them is moved, renamed or deleted.
+- Output is only written inside the library folder (`config.LIBRARY`); `build.py` refuses anything else.
+- The only deletion in the code is `build.remove_temp_dir()`, which refuses any path outside `WORK\tmp`.
+- A book is only delivered after verification (see below); failures are recorded, never half-delivered.
+- Every source candidate gets a recorded decision in `report.csv` — nothing disappears silently.
 
 ## Pipeline
 
-| Step | Script | Output |
+| Step | Script | Output (in the work dir) |
 |---|---|---|
-| 1. Inventory every file in the source folders | `inventory.py` | `inventory.jsonl` |
+| 1. List every file in the source folders (long-path safe) | `inventory.py` | `inventory.jsonl` |
 | 2. `ffprobe` every audio file (duration, codec, bitrate, tags, chapters, cover) | `probe.py` | `catalog.db` |
-| 3. Group files into candidate books (merges `CD1`/`Disc 2`/`Part 3` subfolders, splits multi-book folders by album tag) | `group.py` | `units.json` |
-| 4. Identify author / title / series / narrator, dedupe, pick best copy | *(plan step)* | `plan.json` |
-| 5. Build + verify + deliver each book | `build.py` | library folders |
+| 3. Group files into candidate books | `group.py` | `units.json` |
+| 4a. Write compact candidate summaries in batches | `summarize.py` | `ident/batch_NN.jsonl` |
+| 4b. Identify author / title / series / narrator / language per candidate (LLM agents, rules in [`IDENTIFY_INSTRUCTIONS.md`](IDENTIFY_INSTRUCTIONS.md)) | — | `ident/result_NN.json` |
+| 5. Join split books, dedupe, pick the best copy, name folders | `plan.py` | `plan.json`, `report.csv`, `multi_edition.json` |
+| 6. Build + verify + deliver each book (resumable, parallel) | `build.py` | the library |
 
-All state lives in the work dir (`C:\AudiobookWork` by default, see `config.py`), so every step is resumable.
+`inspect_m4b.py <file-or-folder>` prints duration, format, tags and chapters of finished books.
 
-## Conversion rules (`build.py`)
+All paths live in [`config.py`](config.py) (override with `ABW_SOURCES`, `ABW_LIBRARY`, `ABW_WORK`).
 
-- **Already AAC (m4b/m4a)** → lossless remux (`-c copy`); existing embedded chapters are kept.
-- **MP3 / OGG / FLAC / WMA / mixed** → every source file is decoded to PCM and streamed into a single AAC
-  encoder. Byte counting gives **sample-exact chapter boundaries** and copes with discs at different sample rates.
-  Bitrate follows the source (mono 32–96k, stereo 64–128k, 160k for ≥256k sources); sample rate is kept.
-- Chapters: the source's own chapters when present (offset per file), otherwise one chapter per source file,
-  titled from track tags or filenames.
-- A book is only delivered if verification passes: output is AAC, **duration equals the decoded source total**
-  (±0.5%), chapter count matches, and no chapter is untitled. Any source file that fails to decode fails the book (no silent data loss).
-- Output is written to `<file>.partial` first and renamed once complete.
+## Grouping (`group.py`)
+
+- Disc folders (`CD1`, `Disc 02`, `Part 3`, `Ready Player One (Disc 12)`) and format folders (`mp3`, `Audio`) belong to their parent book.
+- Numbered sibling folders that are disc-sized (< 2.5 h each) are one book; `01 Left Behind`, `02 Tribulation Force` are separate books.
+- Inside a folder, files are clustered by album tag (book numbers kept: *Year 1* ≠ *Year 2*).
+- In single-book folders small leftovers (untagged discs, truncated tags) join the main book. In collection folders they stay separate until identified.
+
+## Plan rules (`plan.py`)
+
+| Decision | When |
+|---|---|
+| **JOINED** | pieces of one title in the same folder, or part folders (`1 of 5` … `5 of 5`, `part1`/`part 2`). Identical copies (same per-file durations) are never joined twice. |
+| **DUPLICATE** | same title, compatible narrator, length within 10 % → only the best copy is built: complete > no bad files > audio quality > chapters > cover |
+| **BUILD** | each edition: different known narrator, abridged vs unabridged, or a recording of clearly different length (labelled `[Alternate 16.8h]` when the name would collide) |
+| **INCOMPLETE** | excerpts under half the length of a complete edition that is being built (original stays on disk) |
+| **SKIPPED** | junk / music |
+
+Manual decisions go in `overrides.json` (format in the `plan.py` docstring).
+
+## Conversion (`build.py`)
+
+- **Already AAC (m4b/m4a)** → lossless remux (`-c copy`); embedded chapters kept.
+- **MP3 / OGG / FLAC / WMA / mixed** → each file decoded to PCM and streamed into one AAC encoder; byte counting
+  gives **sample-exact chapter positions** and handles discs with different sample rates.
+  Bitrate follows the source (mono 32–96k, stereo 64–128k, 160k for ≥256k sources); sample rate kept.
+- Chapters: the source's own chapters (offset per file) or one chapter per source file, titled from tags/filenames.
+- **Verification before delivery:** output is AAC, duration equals the decoded source total (±0.5 %),
+  chapter count matches, no chapter is untitled; any undecodable source file fails the book.
+- Delivered as `<file>.partial`, renamed when complete.
 
 ## Tags written
 
@@ -36,9 +64,9 @@ All state lives in the work dir (`C:\AudiobookWork` by default, see `config.py`)
 |---|---|
 | Title | `©nam`, `©alb` |
 | Author | `©ART`, `aART` |
-| Narrator | `©wrt` (composer — read as narrator by Audiobookshelf / Smart AudioBook Player), `NARRATOR` freeform, comment "Narrated by …" |
-| Series / # | `©grp` ("Series #N"), `SERIES`, `SERIES-PART` freeform |
-| Year, genre, language, description | `©day`, `©gen`, `LANGUAGE`, `desc`/`ldes` |
+| Narrator | `©wrt` (composer — read as narrator by Audiobookshelf / Smart AudioBook Player), `NARRATOR`, comment "Narrated by …" |
+| Series / # | `©grp` ("Series #N"), `SERIES`, `SERIES-PART` |
+| Year, genre, language | `©day`, `©gen`, `LANGUAGE` |
 | Media kind | `stik = 2` (Audiobook) |
 | Cover | `covr` + `cover.jpg` in the folder |
 
@@ -47,15 +75,12 @@ All state lives in the work dir (`C:\AudiobookWork` by default, see `config.py`)
 ```
 Audiobooks Proper/
   <Author>/
-    <Title> {<Narrator>}/                       standalone
+    <Title> {<Narrator>}/                    standalone
       <Author> - <Title>.m4b
       cover.jpg
     <Series>/
-      <Series> <N> - <Title> {<Narrator>}/      series entry
+      Book 01 - <Title> {<Narrator>}/       series entry
 ```
-
-Duplicates: same book + same (or unknown) narrator and similar length → keep the best copy
-(completeness first, then bitrate, chapters, cover). A different narrator is kept as a separate edition.
 
 ## Requirements
 
