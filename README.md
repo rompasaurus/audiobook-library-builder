@@ -113,7 +113,12 @@ Audiobooks Proper/
 ```
 
 Optional suffixes before the narrator: `(Abridged)`, `[INCOMPLETE]`; a second recording that would get the
-same name is labelled `[Alternate 16.8h]`.
+same name is labelled `[Alternate 16.8h]`. If a path would pass Windows' 260-character limit, the subtitle is
+left out of the folder and file names (`Born to Run - Christopher McDougall (2009) {Fred Sanders}`); the tags keep
+the full title.
+
+Books left out on purpose (a second copy of a built book, a broken source) can be marked `skipped` in
+`build_state.db` with a reason; builds never pick them up and `audit.py --failed` lists them.
 
 ## What to listen to next (`recommendations/`)
 

@@ -38,7 +38,7 @@ def main():
 
     # ---- books
     status = collections.Counter()
-    missing, failed = [], []
+    missing, failed, skipped = [], [], []
     built_hours = 0.0
     for item in plan:
         s = state.get(item["id"], {}).get("status", "pending")
@@ -50,9 +50,11 @@ def main():
             built_hours += state[item["id"]]["info"].get("duration", 0) / 3600
         elif s == "failed":
             failed.append((item["out_name"], state[item["id"]]["info"].get("error", "")))
+        elif s == "skipped":
+            skipped.append((item["out_name"], state[item["id"]]["info"].get("reason", "")))
 
     print(f"Books in plan : {len(plan)}")
-    for s in ("done", "failed", "running", "pending"):
+    for s in ("done", "failed", "skipped", "running", "pending"):
         print(f"  {s:8}: {status.get(s, 0)}")
     print(f"Audio built   : {built_hours:,.0f} hours")
 
@@ -92,6 +94,10 @@ def main():
         print("\nFailed books:")
         for name, err in failed:
             print(f"  {name}\n      {err[:300]}")
+    if args.failed and skipped:
+        print("\nSkipped books (left out on purpose):")
+        for name, reason in skipped:
+            print(f"  {name}\n      {reason[:300]}")
 
 
 if __name__ == "__main__":

@@ -141,7 +141,17 @@ def check_uploaded_book(item, book, reported):
     if abs(actual - reported["expected"]) > max(3.0, build.DURATION_TOLERANCE * reported["expected"]):
         problems.append(f"uploaded duration {actual:.1f}s but worker decoded {reported['expected']:.1f}s")
     if source_seconds and abs(actual - source_seconds) > max(120, 0.10 * source_seconds):
-        problems.append(f"uploaded duration {actual:.1f}s is far from the source length {source_seconds:.0f}s")
+        # src_hours comes from file headers, which can be far off for VBR MP3s. Measure the sources exactly
+        # (packet count) and accept the book if it matches that within 2%.
+        lengths = [build.packet_seconds(f) for f in (build.staged_copy(item) or item["files"])]
+        measured = sum(lengths) if None not in lengths else None
+        if measured is None or abs(actual - measured) > max(30, 0.02 * measured):
+            problems.append(f"uploaded duration {actual:.1f}s is far from the source length {source_seconds:.0f}s"
+                            + (f" (measured from packets: {measured:.0f}s)" if measured else
+                               " (some source files could not be measured)"))
+        else:
+            reported.setdefault("log", []).append(
+                f"header estimate {source_seconds:.0f}s was wrong; sources measured {measured:.0f}s, book {actual:.0f}s")
     if len(chapters) != reported["chapters"]:
         problems.append(f"{len(chapters)} chapters but worker reported {reported['chapters']}")
     if any(not ((c.get("tags") or {}).get("title") or "").strip() for c in chapters):

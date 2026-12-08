@@ -345,6 +345,28 @@ def find_cover_and_extras(c, single_book_folder):
     return cover, sorted(pdfs)[:20]
 
 
+MAX_PATH_USED = 240    # Windows paths stop at 260 characters; keep room for ".partial" (used while copying)
+
+
+def book_names(title, author, folder_suffix, taken=lambda folder: False):
+    """(folder, file name) for a book: "Title - Author<suffix>" and "Title - Author.m4b".
+    If the full path would be longer than MAX_PATH_USED, a long subtitle is left out of both names
+    ("Lost Connections - Uncovering the Real Causes ..." -> "Lost Connections"), unless another book already
+    has that shorter folder; then the title is cut at a word instead. The tags always keep the whole title."""
+    main_title = re.split(r":| - ", title)[0].strip()       # subtitles come after ":" or " - "
+    choices = [(title, 100)]
+    if main_title != title and len(main_title) >= 3:
+        choices.append((main_title, 100))
+    choices += [(title, 70), (title, 50), (title, 35)]
+    for name_title, limit in choices:
+        folder = f"{safe_name(name_title, limit)} - {safe_name(first_author(author), 50)}{folder_suffix}"
+        file_name = safe_name(f"{name_title} - {first_author(author)}", limit + 20) + ".m4b"
+        fits = len(os.path.join(LIBRARY, folder, file_name)) + len(".partial") <= MAX_PATH_USED
+        if fits and (name_title == title or not taken(folder)):
+            return folder, file_name
+    return folder, file_name          # still too long (very long author/narrator): the last, shortest choice
+
+
 def plan_item(c, incomplete, used_folders, candidates_per_container):
     r = c["id"]
     narrator = r.get("narrator") or r.get("narrator_known")
@@ -353,15 +375,17 @@ def plan_item(c, incomplete, used_folders, candidates_per_container):
 
     # One flat folder per book:  "Title - Author (Year) {Narrator}"   (series lives in the tags)
     year = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", str(r.get("year") or ""))
-    folder = f"{safe_name(title, 100)} - {safe_name(first_author(author), 50)}"
+    suffix = ""
     if year:
-        folder += f" ({year.group(1)})"
+        suffix += f" ({year.group(1)})"
     if r.get("abridged") is True:
-        folder += " (Abridged)"
+        suffix += " (Abridged)"
     if incomplete:
-        folder += " [INCOMPLETE]"
+        suffix += " [INCOMPLETE]"
     if narrator:
-        folder += " {" + safe_name(narrator, 60) + "}"
+        suffix += " {" + safe_name(narrator, 60) + "}"
+    folder, out_name = book_names(title, author, suffix,
+                                  taken=lambda name: os.path.join(LIBRARY, name).lower() in used_folders)
 
     out_dir = os.path.join(LIBRARY, folder)
     if out_dir.lower() in used_folders:          # another edition already uses this name: label by length
@@ -373,7 +397,7 @@ def plan_item(c, incomplete, used_folders, candidates_per_container):
     return dict(
         id=hashlib.sha1((c["uid"] + "|" + "|".join(c["files"])).encode("utf-8")).hexdigest()[:12],
         uid=c["uid"], files=c["files"], cover=cover, extras=extras,
-        out_dir=out_dir, out_name=safe_name(f"{title} - {first_author(author)}", 120) + ".m4b",
+        out_dir=out_dir, out_name=out_name,
         meta=dict(author=author, title=title, series=r.get("series"), series_index=r.get("series_index"),
                   narrator=narrator, year=r.get("year"), language=r.get("language"),
                   genre="Audiobook" if kind in ("audiobook", "fragment") else kind.replace("_", " ").title()),

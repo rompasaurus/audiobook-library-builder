@@ -84,6 +84,19 @@ def duration_of(probe):
     return float(probe.get("format", {}).get("duration") or 0)
 
 
+def packet_seconds(path):
+    """Exact length of the first audio stream, from its packets (read without decoding, so it is fast).
+    Header durations (duration_of, and the plan's src_hours) can be far off for VBR MP3s without a Xing
+    header. Returns None if ffmpeg cannot read the packets."""
+    result = run(["ffmpeg", "-hide_banner", "-nostats", "-stats_period", "100000", "-stats", "-i", path,
+                  "-map", "0:a:0", "-c", "copy", "-f", "null", "-"])
+    times = re.findall(r"time=(\d+):(\d+):(\d+\.\d+)", stderr_text(result, limit=100000))
+    if result.returncode != 0 or not times:
+        return None
+    hours, minutes, seconds = times[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 def stderr_text(result_or_bytes, limit=1500):
     raw = result_or_bytes if isinstance(result_or_bytes, bytes) else result_or_bytes.stderr
     return (raw or b"").decode("utf-8", "replace").strip()[-limit:]
@@ -151,14 +164,15 @@ def set_state(book_id, status, out=None, info=None):
 
 def claim(book_id, worker, allow_failed=False, allow_done=False):
     """Atomically mark a book 'running' for this worker. Returns False if it is already done, failed
-    (unless allowed) or being built by someone else - so local and remote workers never build the same book."""
+    (unless allowed), skipped, or being built by someone else - so local and remote workers never build the
+    same book. 'skipped' is set by hand for books left out on purpose (e.g. a second copy of a built book)."""
     with state_lock:
         con = sqlite3.connect(BUILD_DB, timeout=60, isolation_level=None)
         try:
             con.execute("BEGIN IMMEDIATE")              # lock the db for the read-then-write
             row = con.execute("SELECT status FROM builds WHERE id = ?", (book_id,)).fetchone()
             status = row[0] if row else None
-            taken = (status == "running"
+            taken = (status in ("running", "skipped")
                      or (status == "done" and not allow_done)
                      or (status == "failed" and not allow_failed))
             if not taken:
@@ -527,7 +541,7 @@ def main():
             if (not args.only or p["id"] in args.only)
             and (args.force or status.get(p["id"]) != "done")
             and (args.retry_failed or args.only or status.get(p["id"]) != "failed")
-            and status.get(p["id"]) != "running"]
+            and status.get(p["id"]) not in ("running", "skipped")]
     if args.sample:
         step = max(1, len(todo) // args.sample)
         todo = todo[::step][:args.sample]
