@@ -73,6 +73,24 @@ for f in files:
         c = f["path"]
     containers[c].append(f)
 
+# sibling folders differing only by a number ("Book 07", "Book 08"...) that are disc-sized -> one book
+sib = collections.defaultdict(list)
+for c in containers:
+    if os.path.isfile(c) or c in SOURCES or os.path.dirname(c) in SOURCES: continue  # top-level folders = separate downloads
+    b = os.path.basename(c)
+    if re.search(r'\d+\s*\)?\s*$', b):
+        stem = re.sub(r'[\s_\-\.\(]*\d+\s*\)?\s*$', '', b).strip()
+        if stem:
+            sib[(os.path.dirname(c), stem.lower())].append(c)
+sibling_merges = []
+for (parent, stem), cs in sib.items():
+    if len(cs) < 2: continue
+    durs = sorted(sum(f["dur"] for f in containers[c]) for c in cs)
+    if durs[len(durs) // 2] < DISC_SIZED:
+        name = os.path.join(parent, os.path.basename(sorted(cs)[0]).rstrip("0123456789 ()-_.") + " [discs merged]")
+        containers[name] = sorted([f for c in cs for f in containers.pop(c)], key=lambda f: f["path"].lower())
+        sibling_merges.append((name, len(cs)))
+
 units = []
 merged_into = []
 for c, fl in containers.items():
@@ -129,6 +147,6 @@ for c, fl in containers.items():
         clusters=[dict(key=k, files=[x["path"] for x in v], dur=sum(x["dur"] for x in v),
                        n=len(v), albums=sorted({x["tags"].get("album", "") for x in v})[:5]) for k, v in clusters.items()]))
 
-json.dump(dict(units=units, merged_into=merged_into, files={f["path"]: f for f in files}), open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
+json.dump(dict(units=units, merged_into=merged_into, sibling_merges=sibling_merges, files={f["path"]: f for f in files}), open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
 print("files", len(files), "containers", len(units), "multi-cluster containers", sum(1 for u in units if u["nclusters"] > 1),
-      "clusters", sum(u["nclusters"] for u in units), "bad files", sum(1 for f in files if f["bad"]), "small clusters merged into main book", len(merged_into))
+      "clusters", sum(u["nclusters"] for u in units), "bad files", sum(1 for f in files if f["bad"]), "small clusters merged into main book", len(merged_into), "sibling disc-folder merges", len(sibling_merges))
