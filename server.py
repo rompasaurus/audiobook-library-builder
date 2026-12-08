@@ -109,7 +109,8 @@ def claim_next(worker):
         release_stale_remote_claims()
         current = statuses()
         available = [item for item in REMOTE_ORDER
-                     if not (current.get(item["id"]) and current[item["id"]][1] in ("done", "running", "failed"))]
+                     if not (current.get(item["id"])
+                             and current[item["id"]][1] in ("done", "running", "failed", "skipped"))]
         staged = [item for item in available if build.staged_copy(item)]
         for item in staged + available:
             if build.claim(item["id"], worker):
@@ -120,8 +121,9 @@ def claim_next(worker):
 def item_for_worker(item):
     """The plan item as a worker sees it: source files by number + name + size, never as paths on this PC."""
     readable = build.staged_copy(item) or item["files"]           # sizes from the SSD copy when staged (same bytes)
-    files = [{"n": n, "name": os.path.basename(f), "size": os.path.getsize(path)}
-             for n, (f, path) in enumerate(zip(item["files"], readable))]
+    names = item.get("source_names") or item["files"]               # original names (chapter titles)
+    files = [{"n": n, "name": os.path.basename(name), "size": os.path.getsize(path)}
+             for n, (name, path) in enumerate(zip(names, readable))]
     cover = item.get("cover")
     return dict(id=item["id"], out_name=item["out_name"], meta=item["meta"], files=files,
                 cover=os.path.basename(cover) if cover and os.path.exists(cover) else None,

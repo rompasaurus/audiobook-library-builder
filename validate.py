@@ -23,6 +23,7 @@ import collections
 import csv
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -58,6 +59,18 @@ def source_duration(path, catalog):
 
 # ================================================================ structure + tags
 
+def packet_seconds(path):
+    """Exact audio length of path from its packets (no decoding). Own copy, so this check does not use build.py."""
+    result = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-stats_period", "100000", "-stats", "-i", path,
+                             "-map", "0:a:0", "-c", "copy", "-f", "null", "-"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    times = re.findall(r"time=(\d+):(\d+):(\d+\.\d+)", result.stderr)
+    if result.returncode != 0 or not times:
+        return None
+    hours, minutes, seconds = times[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 def check_structure(item, record, probe):
     problems = []
     info = record["info"]
@@ -70,7 +83,12 @@ def check_structure(item, record, probe):
     duration = float(probe.get("format", {}).get("duration") or 0)
     source_seconds = (item.get("src_hours") or 0) * 3600
     if source_seconds and abs(duration - source_seconds) > max(120, 0.10 * source_seconds):
-        problems.append(f"length {duration / 3600:.2f} h but sources are {source_seconds / 3600:.2f} h")
+        # src_hours is a header estimate (wrong for many VBR MP3s): measure the sources exactly before complaining
+        lengths = [packet_seconds(f) for f in item["files"]]
+        measured = sum(lengths) if None not in lengths else None
+        if measured is None or abs(duration - measured) > max(30, 0.02 * measured):
+            problems.append(f"length {duration / 3600:.2f} h but sources are {source_seconds / 3600:.2f} h"
+                            + (f" (measured: {measured / 3600:.2f} h)" if measured else ""))
 
     chapters = probe.get("chapters") or []
     if len(chapters) != info.get("chapters"):
@@ -166,6 +184,13 @@ def check_content(item, chapters, catalog):
         expected = file_start + offset
         haystack = pcm(item_out(item), expected - SEARCH_SECONDS, 2 * SEARCH_SECONDS + NEEDLE_SECONDS)
         score, found_at = find_sample(needle, haystack)
+        if score < MATCH_THRESHOLD and not one_chapter_per_file and k > 0:
+            # The position came from header lengths, which are wrong for many VBR MP3s: retry with exact lengths.
+            exact = [packet_seconds(f) for f in files[:k]]
+            if None not in exact:
+                expected = sum(exact) + offset
+                haystack = pcm(item_out(item), expected - SEARCH_SECONDS, 2 * SEARCH_SECONDS + NEEDLE_SECONDS)
+                score, found_at = find_sample(needle, haystack)
         shift = (expected - SEARCH_SECONDS if expected > SEARCH_SECONDS else 0.0) + found_at - expected
         if score < MATCH_THRESHOLD:
             problems.append(f"file {k + 1}: source audio not found near {expected:.0f}s (best match {score:.2f})")

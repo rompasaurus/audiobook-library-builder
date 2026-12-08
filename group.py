@@ -72,8 +72,14 @@ def without_numbers(k):
     return " ".join(re.sub(r"\d+", " ", k).split())
 
 
+def natural_key(path):
+    """Sort key that puts numbers in number order: "Track 2" before "Track 10" (plain text order puts "Track 10"
+    first, which scrambled the chapters of every book with unpadded file numbers)."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.lower())]
+
+
 def by_path(files):
-    return sorted(files, key=lambda f: f["path"].lower())
+    return sorted(files, key=lambda f: natural_key(f["path"]))
 
 
 def total_duration(files):
@@ -238,7 +244,7 @@ def main():
 
     units, leftover_merges = [], []
     for container, members in containers.items():
-        members.sort(key=lambda f: f["path"].lower())
+        members.sort(key=lambda f: natural_key(f["path"]))
         clusters = cluster_by_name(members)
         if len(clusters) > 1:
             clusters = merge_numbered_discs(clusters)

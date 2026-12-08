@@ -34,6 +34,7 @@ import re
 import unicodedata
 
 from config import UNITS, WORK, PLAN, LIBRARY, SOURCES
+from group import natural_key
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OVERRIDES = os.path.join(HERE, "overrides.json")
@@ -149,7 +150,7 @@ def apply_overrides(cands, overrides, report, files_db):
                 main["files"] += other["files"]
                 report(other, "JOINED", f"into {main['uid']}: {why}")
                 other["joined"] = True
-            main["files"].sort(key=str.lower)
+            main["files"].sort(key=natural_key)
             measure(main, files_db)
         elif o.get("skip"):
             cands[o["uid"]]["skipped"] = why
@@ -244,7 +245,7 @@ def join_pieces(pieces, files_db, report, why):
         main["files"] += other["files"]
         other["joined"] = True
         report(other, "JOINED", f"into {main['uid']}: {why}")
-    main["files"].sort(key=str.lower)
+    main["files"].sort(key=natural_key)
     main["joined_pieces"] = len(distinct)      # kind stays as identified; split_editions decides if it is complete
     main["id"]["notes"] = f"joined from {len(distinct)} pieces ({why})"
     measure(main, files_db)
