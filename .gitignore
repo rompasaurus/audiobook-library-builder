@@ -8,3 +8,5 @@ tmp/
 testout/
 .env
 remote-scripts/token.txt
+remote-scripts/server.txt
+remote-scripts/repo.txt

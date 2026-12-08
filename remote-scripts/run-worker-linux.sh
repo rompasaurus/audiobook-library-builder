@@ -5,12 +5,15 @@
 #   2. INSTALL whatever is missing with the system package manager (asks for your sudo password),
 #              then a private Python venv with mutagen in ~/abw/venv
 #   3. CHECK   again - stops with a clear message if anything is still missing
-#   4. RUN     the worker (fetched fresh from the job server on dookintel), sleep blocked while it runs
+#   4. RUN     the worker (fetched fresh from the job server), sleep blocked while it runs
+#
+# Needs token.txt and server.txt (e.g. http://100.64.0.1:8765) next to this script - or ABW_TOKEN /
+# ABW_SERVER in front of the command. Both are remembered in ~/abw for the next start.
 #
 # Start:  bash run-worker-linux.sh                 (extra options are passed on, e.g. --threads 12)
-#   without the share:
-#     curl -fsS -o ~/run-worker-linux.sh "http://100.123.110.40:8765/bundle/run-worker-linux.sh?token=TOKEN"
-#     ABW_TOKEN=TOKEN bash ~/run-worker-linux.sh
+#   without a share:
+#     curl -fsS -o ~/run-worker-linux.sh "http://SERVER:8765/bundle/run-worker-linux.sh?token=TOKEN"
+#     ABW_SERVER=http://SERVER:8765 ABW_TOKEN=TOKEN bash ~/run-worker-linux.sh
 # Stop:   Ctrl+C, or  echo stop > ~/abw/STOP   (finishes the current books first)
 #
 # Writes only to ~/abw (plus system packages, if missing). The only deletion is the old ~/abw/STOP file,
@@ -18,8 +21,6 @@
 
 set -uo pipefail          # no "set -e": every step checks its own result and says what went wrong
 
-SERVER="http://100.123.110.40:8765"
-SERVER_IP="100.123.110.40"
 WORK="$HOME/abw"
 VENV="$WORK/venv"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,10 +63,12 @@ find_python() {
     return 1
 }
 
-read_token() {
-    if [ -n "${ABW_TOKEN:-}" ]; then echo "$ABW_TOKEN"; return 0; fi
-    local f
-    for f in "$HERE/token.txt" "$WORK/token.txt"; do
+read_setting() {
+    # $1 = environment variable, $2 = file name: the variable wins, then the file next to this script,
+    # then the copy remembered in ~/abw from an earlier start.
+    local value="${!1:-}" f
+    if [ -n "$value" ]; then echo "$value"; return 0; fi
+    for f in "$HERE/$2" "$WORK/$2"; do
         if [ -f "$f" ]; then tr -d '[:space:]' < "$f"; return 0; fi
     done
     return 1
@@ -94,9 +97,15 @@ echo "== Audiobook worker for Linux =="
 for tool in curl tr; do
     command -v "$tool" >/dev/null 2>&1 || fail "'$tool' is missing - install it with your package manager."
 done
-TOKEN="$(read_token)" || fail "no access token: put token.txt next to this script, or run with ABW_TOKEN=... in front."
+TOKEN="$(read_setting ABW_TOKEN token.txt)" \
+    || fail "no access token: put token.txt next to this script, or run with ABW_TOKEN=... in front."
+SERVER="$(read_setting ABW_SERVER server.txt)" \
+    || fail "no server address: put server.txt (e.g. http://100.64.0.1:8765) next to this script, or run with ABW_SERVER=... in front."
+SERVER="${SERVER%/}"
+SERVER_IP="${SERVER#*://}"; SERVER_IP="${SERVER_IP%%[:/]*}"      # host part, for the ping diagnosis
 mkdir -p "$WORK" || fail "cannot create $WORK"
 echo "$TOKEN" > "$WORK/token.txt"      # remembered for the next start
+echo "$SERVER" > "$WORK/server.txt"
 
 # ---------------------------------------------------------------- 1. check, 2. install
 
@@ -127,9 +136,9 @@ echo
 echo "== Checking the connection to the job server ($SERVER) =="
 if ! curl -fsS -m 15 -o /dev/null -H "X-Token: $TOKEN" "$SERVER/bundle/config.py"; then
     if ping -c 1 -W 3 "$SERVER_IP" >/dev/null 2>&1; then
-        fail "dookintel answers but the job server does not: start 'dookintel - start server and build.cmd' there (or the token is wrong)."
+        fail "the server PC answers but the job server does not: start 'Server PC - start server and build.cmd' there (or the token is wrong)."
     fi
-    fail "dookintel ($SERVER_IP) is not reachable: is Tailscale up on this computer (sudo tailscale up) and is dookintel on?"
+    fail "the server PC ($SERVER_IP) is not reachable: is Tailscale up on this computer (sudo tailscale up) and is the server PC on?"
 fi
 row "[ok]" "server" "$SERVER"
 

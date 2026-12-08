@@ -82,8 +82,12 @@ Encoding is CPU-bound, so other machines on the tailnet can take books:
 # on the server PC
 python server.py
 # on a worker
-python worker.py --server http://100.123.110.40:8765 --token <token> [--threads N]
+python worker.py --server http://<server-tailscale-ip>:8765 --token <token> [--threads N]
 ```
+
+Ready-made start scripts (dependency check + install, then run) for Windows, macOS and Linux are in
+[`remote-scripts/`](remote-scripts/README.txt). Put `token.txt` (from `WORK/remote_token.txt`) and `server.txt`
+(e.g. `http://100.64.0.1:8765`) next to them - both are git-ignored.
 
 ## Tags written
 

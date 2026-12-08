@@ -1,6 +1,8 @@
-# Audiobook worker for a Windows PC (moople, dooktv-1, ...).
+# Audiobook worker for a Windows PC.
 # Installs whatever is missing (Python, ffmpeg, mutagen), fetches the current worker.py from the
-# job server on dookintel, and builds books until the queue is empty or you stop it.
+# job server, and builds books until the queue is empty or you stop it.
+# Needs token.txt and server.txt (e.g. http://100.64.0.1:8765) next to this script, or the environment
+# variables ABW_TOKEN / ABW_SERVER. Both are remembered in C:\abw for the next start.
 #
 #   Start : double-click "Windows - start worker.cmd"   (extra options, e.g. -threads 4, can be passed to this script)
 #   Stop  : Ctrl+C, or double-click "Windows - stop worker after current books.cmd"
@@ -11,9 +13,23 @@ param([int]$threads = 0)
 
 # Not "Stop": Windows PowerShell 5.1 would treat any stderr output of python/winget as fatal. Failures are checked explicitly.
 $ErrorActionPreference = "Continue"
-$Server = "http://100.123.110.40:8765"
 $Work   = "C:\abw"
-$Token  = (Get-Content (Join-Path $PSScriptRoot "token.txt") -Raw).Trim()
+
+function Read-Setting($envName, $fileName) {
+    # The environment variable wins, then the file next to this script, then the copy remembered in C:\abw.
+    $value = [Environment]::GetEnvironmentVariable($envName)
+    if ($value) { return $value.Trim() }
+    foreach ($file in @((Join-Path $PSScriptRoot $fileName), (Join-Path $Work $fileName))) {
+        if (Test-Path $file) { return (Get-Content $file -Raw).Trim() }
+    }
+    return $null
+}
+
+$Token  = Read-Setting "ABW_TOKEN" "token.txt"
+$Server = Read-Setting "ABW_SERVER" "server.txt"
+if (-not $Token)  { throw "No access token: put token.txt next to this script (or set ABW_TOKEN)." }
+if (-not $Server) { throw "No server address: put server.txt (e.g. http://100.64.0.1:8765) next to this script (or set ABW_SERVER)." }
+$Server = $Server.TrimEnd("/")
 
 function Update-PathFromRegistry {
     $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
@@ -51,6 +67,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 New-Item -ItemType Directory -Force $Work | Out-Null
+Set-Content -Path (Join-Path $Work "token.txt") -Value $Token -Encoding ascii      # remembered for the next start
+Set-Content -Path (Join-Path $Work "server.txt") -Value $Server -Encoding ascii
 $stopFile = Join-Path $Work "STOP"
 if (Test-Path $stopFile) {
     Write-Host "Removing old stop file $stopFile"
@@ -61,7 +79,7 @@ Write-Host "Fetching worker.py from $Server ..."
 try {
     Invoke-WebRequest "$Server/bundle/worker.py" -Headers @{ "X-Token" = $Token } -OutFile (Join-Path $Work "worker.py") -UseBasicParsing -ErrorAction Stop
 } catch {
-    throw "Cannot reach the job server at $Server. Is dookintel on, Tailscale connected here, and server.py running there?"
+    throw "Cannot reach the job server at $Server. Is the server PC on, Tailscale connected here, and server.py running there?"
 }
 
 # Keep this computer awake while the worker runs (released automatically when this window closes).

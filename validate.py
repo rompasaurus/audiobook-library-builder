@@ -3,7 +3,7 @@
     python validate.py                     structure + tags of every built book
     python validate.py --content           + audio content check against the original source files
     python validate.py --decode            + decode every book completely (finds corrupt audio frames)
-    python validate.py --worker DookTV     only books built by computers whose name contains this
+    python validate.py --worker laptop     only books built by computers whose name contains this
     python validate.py --threads 6
 
 Checks per book

@@ -1,6 +1,6 @@
 """Remote worker: builds books for the job server (server.py) on another computer's CPU.
 
-    python worker.py --server http://100.123.110.40:8765 --token TOKEN [--threads N] [--name NAME] [--work DIR]
+    python worker.py --server http://SERVER-TAILSCALE-IP:8765 --token TOKEN [--threads N] [--name NAME] [--work DIR]
 
 Needs: Python 3.10+, ffmpeg + ffprobe on PATH, and mutagen (pip install mutagen).
 
@@ -176,7 +176,7 @@ def thread_loop(build, number, stop_file):
 def main():
     global server_url, token, worker_name
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", required=True, help="e.g. http://100.123.110.40:8765")
+    ap.add_argument("--server", required=True, help="e.g. http://100.64.0.1:8765 (the server PC's Tailscale IP)")
     ap.add_argument("--token", required=True)
     ap.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 2) - 1), help="books built in parallel")
     ap.add_argument("--name", default=socket.gethostname().split(".")[0], help="worker name shown on the server")

@@ -1,7 +1,7 @@
 """Job server: lets other computers on the tailnet build books (they run worker.py).
 Run it on the PC that holds the sources and the library, next to (or instead of) build.py.
 
-    python server.py [--host 100.123.110.40] [--port 8765]
+    python server.py [--host ADDRESS] [--port 8765]      (default address: this PC's Tailscale IP)
 
 What a remote worker can do - and nothing else:
   - claim a book from plan.json (marked 'running' in build_state.db, exactly like a local build,
@@ -312,11 +312,24 @@ class QuietServer(ThreadingHTTPServer):
         print(f"connection from {client_address[0]} ended abruptly", flush=True)
 
 
+def tailscale_ip():
+    """This PC's Tailscale IPv4 address, so only computers on the tailnet can reach the server."""
+    try:
+        result = build.run(["tailscale", "ip", "-4"])
+        return result.stdout.decode().split()[0] if result.returncode == 0 and result.stdout.strip() else None
+    except OSError:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--host", default="100.123.110.40", help="address to listen on (default: this PC's Tailscale IP)")
+    ap.add_argument("--host", help="address to listen on (default: this PC's Tailscale IP)")
     ap.add_argument("--port", type=int, default=8765)
     args = ap.parse_args()
+    if not args.host:
+        args.host = tailscale_ip()
+        if not args.host:
+            raise SystemExit("Tailscale IP not found (is Tailscale running?) - pass --host ADDRESS explicitly")
     Handler.token = load_token()
     os.makedirs(UPLOADS, exist_ok=True)
     server = QuietServer((args.host, args.port), Handler)
