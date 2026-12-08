@@ -16,11 +16,22 @@ WINDOWS (moople, dooktv-1)
   Files : C:\abw (temporary downloads/encodes; cleaned up after each book)
 
 MAC (MacBook Pro M1 Max)
-  Needs Homebrew (https://brew.sh) for ffmpeg.
-  Start : open Terminal, then:   bash "<this folder>/run-worker-mac.sh"
-          (from the network share the folder is usually /Volumes/TV Shows 3/Audiobook Workers)
+  Start : double-click "Mac - start worker.command", or in Terminal:
+            bash "/Volumes/TV Shows 3/Audiobook Workers/run-worker-mac.sh"
+          (checks + installs Homebrew/ffmpeg/Python/mutagen first, then runs)
   Stop  : Ctrl+C, or  bash "<this folder>/stop-worker-mac.sh"  (finishes running books first)
   Files : ~/abw
+
+LINUX (CachyOS desktop + laptop; also Arch / Debian / Ubuntu / Fedora)
+  First : Tailscale must be up:   sudo systemctl enable --now tailscaled && sudo tailscale up
+  Start : open this folder from the network (\\dookintel\TV Shows 3\Audiobook Workers), then
+            bash "<this folder>/run-worker-linux.sh"
+          (checks + installs ffmpeg/Python with pacman/apt/dnf - asks for sudo - then runs)
+          If the file manager cannot give you a terminal in the share: copy this whole folder to your
+          home folder and run it from there:   bash ~/"Audiobook Workers"/run-worker-linux.sh
+  Stop  : Ctrl+C, or  echo stop > ~/abw/STOP  (finishes running books first)
+  Files : ~/abw
+  Two computers must not have the same name: if they do, add  --name laptop  to the command on one.
 
 Options: more/fewer parallel books (default = CPU cores - 1):
   Windows: "Windows - start worker.cmd" -threads 4      Mac: bash run-worker-mac.sh --threads 8

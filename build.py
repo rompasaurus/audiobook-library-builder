@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 
-from config import TMP, PLAN, BUILD_DB, LIBRARY, WORK
+from config import TMP, PLAN, BUILD_DB, LIBRARY, WORK, STAGE
 
 NO_CONSOLE_WINDOW = 0x08000000 if os.name == "nt" else 0    # Windows-only flag (worker.py also runs on macOS/Linux)
 COPYABLE_EXTENSIONS = {".m4b", ".m4a", ".mp4", ".aac"}
@@ -87,6 +87,47 @@ def duration_of(probe):
 def stderr_text(result_or_bytes, limit=1500):
     raw = result_or_bytes if isinstance(result_or_bytes, bytes) else result_or_bytes.stderr
     return (raw or b"").decode("utf-8", "replace").strip()[-limit:]
+
+
+# ================================================================ build order + staging SSD
+
+ENCODE_EXTENSIONS = {".mp3", ".ogg", ".flac", ".wma", ".wav", ".opus"}
+
+
+def needs_encoding(item):
+    return any(os.path.splitext(f)[1].lower() in ENCODE_EXTENSIONS for f in item["files"])
+
+
+def local_order(plan):
+    """This PC builds the biggest books first."""
+    return sorted(plan, key=lambda p: -p.get("est_bytes", 0))
+
+
+def remote_order(plan):
+    """Remote workers get MP3/OGG/... books (CPU work, small downloads) smallest first; copy-only books last."""
+    return sorted(plan, key=lambda p: (not needs_encoding(p), p.get("est_bytes", 0)))
+
+
+def staged_name(n, source_path):
+    return f"{n:04d}{os.path.splitext(source_path)[1].lower()}"
+
+
+def staged_copy(item):
+    """Paths of this book's source files on the staging SSD (made by stage.py), or None if the book is not
+    completely staged. 'complete.json' is written only after every file was copied and size-checked."""
+    folder = os.path.join(STAGE, item["id"])
+    marker = os.path.join(folder, "complete.json")
+    if not os.path.exists(marker):
+        return None
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            sizes = json.load(fh)["sizes"]
+        files = [os.path.join(folder, staged_name(n, f)) for n, f in enumerate(item["files"])]
+        if len(sizes) == len(files) and all(os.path.getsize(f) == s for f, s in zip(files, sizes)):
+            return files
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
 
 
 # ================================================================ build state (resumable)
@@ -448,9 +489,12 @@ def build(item, worker="local"):
     workdir = os.path.join(TMP, item["id"])
     remove_temp_dir(workdir)                    # leftovers from an earlier failed attempt
     os.makedirs(workdir)
-    book, cover, info = make_book(item, workdir)
+    staged = staged_copy(item)                  # read from the staging SSD when stage.py already copied it
+    source_item = dict(item, files=staged, source_names=item["files"]) if staged else item
+    book, cover, info = make_book(source_item, workdir)
     destination = deliver(book, cover, item, info["log"])
     info["worker"] = worker
+    info["staged"] = bool(staged)
     remove_temp_dir(workdir)
     return destination, info
 
@@ -487,7 +531,7 @@ def main():
     if args.sample:
         step = max(1, len(todo) // args.sample)
         todo = todo[::step][:args.sample]
-    todo.sort(key=lambda p: -p.get("est_bytes", 0))        # biggest first: better use of workers
+    todo = local_order(todo)                               # biggest first: better use of workers
     if args.limit:
         todo = todo[:args.limit]
     print(f"building {len(todo)} books with {args.workers} workers", flush=True)

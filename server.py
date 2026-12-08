@@ -37,6 +37,7 @@ REPO = os.path.dirname(os.path.abspath(__file__))
 # Files a worker may download (its program code and start scripts): name -> path in the repo
 BUNDLE = {"build.py": "build.py", "config.py": "config.py", "worker.py": "worker.py",
           "run-worker-mac.sh": os.path.join("remote-scripts", "run-worker-mac.sh"),
+          "run-worker-linux.sh": os.path.join("remote-scripts", "run-worker-linux.sh"),
           "run-worker-windows.ps1": os.path.join("remote-scripts", "run-worker-windows.ps1")}
 TOKEN_FILE = os.path.join(WORK, "remote_token.txt")
 UPLOADS = os.path.join(TMP, "remote")
@@ -44,7 +45,6 @@ STALE_AFTER = 30 * 60          # a remote claim without heartbeat for 30 min is 
 COPY_CHUNK = 4 << 20
 BOOK_ID = re.compile(r"^[0-9a-f]{12}$")
 UPLOAD_NAMES = {"book.m4b", "cover.jpg", "cover.png"}
-ENCODE_FIRST = {".mp3", ".ogg", ".flac", ".wma", ".wav", ".opus"}   # CPU-heavy books suit remote workers best
 
 
 def load_token():
@@ -60,13 +60,8 @@ with open(PLAN, encoding="utf-8") as fh:
 PLAN_BY_ID = {p["id"]: p for p in PLAN_ITEMS}
 
 
-def needs_encoding(item):
-    return any(os.path.splitext(f)[1].lower() in ENCODE_FIRST for f in item["files"])
-
-
-# Remote workers take MP3/OGG/... books (CPU work, small downloads) smallest first; this PC's build.py
-# works from the biggest down. Copy-only books (already AAC) are offered last.
-REMOTE_ORDER = sorted(PLAN_ITEMS, key=lambda p: (not needs_encoding(p), p.get("est_bytes", 0)))
+# Remote workers take MP3/OGG/... books smallest first; this PC's build.py works from the biggest down.
+REMOTE_ORDER = build.remote_order(PLAN_ITEMS)
 
 
 def statuses():
@@ -108,13 +103,15 @@ def claimed_by(book_id, worker):
 claim_lock = threading.Lock()
 
 def claim_next(worker):
+    """Next book for a remote worker: books already on the staging SSD first (fast to serve, no HDD seeking),
+    otherwise the next one in remote order."""
     with claim_lock:
         release_stale_remote_claims()
         current = statuses()
-        for item in REMOTE_ORDER:
-            row = current.get(item["id"])
-            if row and row[1] in ("done", "running", "failed"):
-                continue
+        available = [item for item in REMOTE_ORDER
+                     if not (current.get(item["id"]) and current[item["id"]][1] in ("done", "running", "failed"))]
+        staged = [item for item in available if build.staged_copy(item)]
+        for item in staged + available:
             if build.claim(item["id"], worker):
                 return item
     return None
@@ -122,7 +119,9 @@ def claim_next(worker):
 
 def item_for_worker(item):
     """The plan item as a worker sees it: source files by number + name + size, never as paths on this PC."""
-    files = [{"n": n, "name": os.path.basename(f), "size": os.path.getsize(f)} for n, f in enumerate(item["files"])]
+    readable = build.staged_copy(item) or item["files"]           # sizes from the SSD copy when staged (same bytes)
+    files = [{"n": n, "name": os.path.basename(f), "size": os.path.getsize(path)}
+             for n, (f, path) in enumerate(zip(item["files"], readable))]
     cover = item.get("cover")
     return dict(id=item["id"], out_name=item["out_name"], meta=item["meta"], files=files,
                 cover=os.path.basename(cover) if cover and os.path.exists(cover) else None,
@@ -230,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(p) == 2 and p[0] == "bundle" and p[1] in BUNDLE:
                 return self.reply_file(os.path.join(REPO, BUNDLE[p[1]]))
             if len(p) == 3 and p[0] == "file" and self.book_id_ok(p[1]):
-                files = PLAN_BY_ID[p[1]]["files"]
+                item = PLAN_BY_ID[p[1]]
+                files = build.staged_copy(item) or item["files"]      # staging SSD if staged, else the HDD
                 n = int(p[2])
                 if 0 <= n < len(files):
                     return self.reply_file(files[n])

@@ -26,6 +26,9 @@ LIBRARY = os.environ.get("ABW_LIBRARY", r"F:\MEDIA\Audiobooks Proper")
 WORK = os.environ.get("ABW_WORK", r"C:\AudiobookWork")
 TMP = os.path.join(WORK, "tmp")
 
+# Optional staging SSD (stage.py copies upcoming books here so builds don't all read the slow HDD at once).
+STAGE = os.environ.get("ABW_STAGE", r"D:\abw-cache")
+
 INVENTORY = os.path.join(WORK, "inventory.jsonl")
 CATALOG_DB = os.path.join(WORK, "catalog.db")      # ffprobe results per file
 UNITS = os.path.join(WORK, "units.json")            # grouped candidate book units
