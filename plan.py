@@ -322,15 +322,6 @@ def split_editions(group):
 
 # ================================================================ output naming
 
-def series_folder_name(r, title):
-    index = str(r.get("series_index") or "")
-    if not r.get("series") or not index:
-        return title
-    whole, _, fraction = index.partition(".")
-    number = whole.zfill(2) if whole.isdigit() else whole
-    return f"Book {number}{'.' + fraction if fraction else ''} - {title}"
-
-
 def find_cover_and_extras(c, single_book_folder):
     """Best image in the book's folders (cover/folder/front preferred, else largest) and companion PDFs."""
     folders = {os.path.dirname(f) for f in c["files"]}
@@ -360,19 +351,19 @@ def plan_item(c, incomplete, used_folders, candidates_per_container):
     author = r.get("author") or "Unknown Author"
     title = r["title"].strip()
 
-    folder_title = series_folder_name(r, title)
+    # One flat folder per book:  "Title - Author (Year) {Narrator}"   (series lives in the tags)
+    year = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", str(r.get("year") or ""))
+    folder = f"{safe_name(title, 100)} - {safe_name(first_author(author), 50)}"
+    if year:
+        folder += f" ({year.group(1)})"
     if r.get("abridged") is True:
-        folder_title += " (Abridged)"
+        folder += " (Abridged)"
     if incomplete:
-        folder_title += " [INCOMPLETE]"
+        folder += " [INCOMPLETE]"
     if narrator:
-        folder_title += " {" + narrator + "}"
+        folder += " {" + safe_name(narrator, 60) + "}"
 
-    parts = [LIBRARY, safe_name(first_author(author), 60)]
-    if r.get("series"):
-        parts.append(safe_name(r["series"], 70))
-    parts.append(safe_name(folder_title, 110))
-    out_dir = os.path.join(*parts)
+    out_dir = os.path.join(LIBRARY, folder)
     if out_dir.lower() in used_folders:          # another edition already uses this name: label by length
         out_dir += f" [Alternate {c['dur'] / 3600:.1f}h]"
     used_folders[out_dir.lower()] += 1
@@ -382,7 +373,7 @@ def plan_item(c, incomplete, used_folders, candidates_per_container):
     return dict(
         id=hashlib.sha1((c["uid"] + "|" + "|".join(c["files"])).encode("utf-8")).hexdigest()[:12],
         uid=c["uid"], files=c["files"], cover=cover, extras=extras,
-        out_dir=out_dir, out_name=safe_name(f"{first_author(author)} - {title}", 120) + ".m4b",
+        out_dir=out_dir, out_name=safe_name(f"{title} - {first_author(author)}", 120) + ".m4b",
         meta=dict(author=author, title=title, series=r.get("series"), series_index=r.get("series_index"),
                   narrator=narrator, year=r.get("year"), language=r.get("language"),
                   genre="Audiobook" if kind in ("audiobook", "fragment") else kind.replace("_", " ").title()),

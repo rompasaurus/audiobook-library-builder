@@ -72,15 +72,17 @@ Manual decisions go in `overrides.json` (format in the `plan.py` docstring).
 
 ## Library layout
 
+Flat: one folder per book directly in the library (series is kept in the tags).
+
 ```
 Audiobooks Proper/
-  <Author>/
-    <Title> {<Narrator>}/                    standalone
-      <Author> - <Title>.m4b
-      cover.jpg
-    <Series>/
-      Book 01 - <Title> {<Narrator>}/       series entry
+  <Title> - <Author> (<Year>) {<Narrator>}/
+    <Title> - <Author>.m4b
+    cover.jpg
 ```
+
+Optional suffixes before the narrator: `(Abridged)`, `[INCOMPLETE]`; a second recording that would get the
+same name is labelled `[Alternate 16.8h]`.
 
 ## Requirements
 

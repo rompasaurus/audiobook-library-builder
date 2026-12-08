@@ -420,6 +420,7 @@ def main():
     ap.add_argument("--limit", type=int, help="build at most N books")
     ap.add_argument("--retry-failed", action="store_true", help="also retry books that failed before")
     ap.add_argument("--force", action="store_true", help="rebuild even if already done (use with --only)")
+    ap.add_argument("--sample", type=int, help="build N books spread evenly over the plan (pilot run)")
     ap.add_argument("--plan", default=PLAN, help="plan file (default: WORK/plan.json)")
     args = ap.parse_args()
 
@@ -433,6 +434,9 @@ def main():
             if (not args.only or p["id"] in args.only)
             and (args.force or status.get(p["id"]) != "done")
             and (args.retry_failed or args.only or status.get(p["id"]) != "failed")]
+    if args.sample:
+        step = max(1, len(todo) // args.sample)
+        todo = todo[::step][:args.sample]
     todo.sort(key=lambda p: -p.get("est_bytes", 0))        # biggest first: better use of workers
     if args.limit:
         todo = todo[:args.limit]
