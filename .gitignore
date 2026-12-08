@@ -7,3 +7,4 @@ plan.json
 tmp/
 testout/
 .env
+remote-scripts/token.txt
