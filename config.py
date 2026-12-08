@@ -7,7 +7,17 @@ SOURCES = [p for p in os.environ.get("ABW_SOURCES", "").split(";") if p] or [
     r"F:\MEDIA\Audiobooks Readarr pull",
     r"F:\MEDIA\German Audiobooks",
     r"F:\MEDIA\readarr",
+    r"F:\MEDIA\AAX",  # Audible downloads: the .m4b files are already decrypted
 ]
+
+# Extensions never used as sources: .aaxc = still-encrypted Audible copy,
+# .aax = byte-identical to the decrypted .m4b next to it.
+SKIP_EXT = {".aax", ".aaxc"}
+
+def longpath(p):
+    """Windows extended-length path so >260-char folders (common in Readarr pulls) are readable."""
+    p = str(p)
+    return p if p.startswith("\\\\?\\") else "\\\\?\\" + p
 
 # Final organised library (one folder per book).
 LIBRARY = os.environ.get("ABW_LIBRARY", r"F:\MEDIA\Audiobooks Proper")

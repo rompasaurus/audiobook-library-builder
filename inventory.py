@@ -2,7 +2,10 @@
 Read-only: never modifies sources."""
 import os, json, sys, time
 
-from config import SOURCES, INVENTORY as OUT
+from config import SOURCES, INVENTORY as OUT, longpath
+
+def short(p):
+    return p[4:] if p.startswith("\\\\?\\") else p
 
 def walk(root):
     stack = [root]
@@ -25,7 +28,8 @@ t = time.time()
 n = 0
 with open(OUT, "w", encoding="utf-8") as f:
     for src in SOURCES:
-        for p, s in walk(src):
+        for p, s in walk(longpath(src)):
+            p = short(p)
             ext = os.path.splitext(p)[1].lower()
             f.write(json.dumps({"src": src, "path": p, "size": s, "ext": ext}, ensure_ascii=False) + "\n")
             n += 1

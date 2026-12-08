@@ -2,7 +2,7 @@
 import json, sqlite3, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from config import CATALOG_DB as DB, INVENTORY as INV
+from config import CATALOG_DB as DB, INVENTORY as INV, SKIP_EXT
 AUDIO = {".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus", ".flac", ".wma", ".wav", ".mp4", ".mka", ".aax", ".aaxc", ".oga", ".mp2"}
 
 con = sqlite3.connect(DB)
@@ -14,7 +14,7 @@ done = {r[0] for r in con.execute("SELECT path FROM files WHERE probe IS NOT NUL
 todo = []
 for line in open(INV, encoding="utf-8"):
     r = json.loads(line)
-    if r["ext"] in AUDIO and r["path"] not in done:
+    if r["ext"] in AUDIO and r["ext"] not in SKIP_EXT and r["path"] not in done:
         todo.append(r)
 print("to probe:", len(todo), flush=True)
 

@@ -1,9 +1,12 @@
 """Group probed audio files into candidate book units -> units.json"""
-import json, sqlite3, os, re, collections, unicodedata
+import json, sqlite3, os, re, collections, unicodedata, difflib
 
 from config import CATALOG_DB as DB, UNITS as OUT, SOURCES
 
-DISC = re.compile(r'^\s*((cd|disc|disk|disque|part|teil|d|side|tape|kassette|cassette|seite)[\s_\-\.]*\d+\w?(\s*(of|von)\s*\d+)?|\d{1,3}|cd\d+\s*mp3s?)\b.*$', re.I)
+# disc folder: "CD1", "Disc 02 - xyz", "Part 3", a bare "2"  (but NOT "01 Left Behind" = a numbered book)
+DISC = re.compile(r'^\s*(?:(?:cd|disc|disk|disque|part|teil|d|side|tape|kassette|cassette|seite)[\s_\-\.]*\d+\w?(?:\s*(?:of|von)\s*\d+)?\b.*|\d{1,3}|cd\d+\s*mp3s?)\s*$', re.I)
+# disc marker at the end: "Ready Player One (Disc 12)", "Dune - CD 3"
+DISC_END = re.compile(r'[\(\[\s_\-](?:cd|disc|disk|disque)[\s_\-\.]*\d+\s*(?:of\s*\d+)?[\)\]]?\s*$', re.I)
 TRANSPARENT = re.compile(r'^(mp3|mp3s|m4b|m4a|audio|audiobook|files|unabridged|ungekürzt|ungekuerzt|aac|128k|64k|\d+\s*kbps)$', re.I)
 
 def nfc(s): return unicodedata.normalize("NFC", s)
@@ -15,16 +18,22 @@ def container_of(d):
         parent = os.path.dirname(d)
         if d in SOURCES or parent in SOURCES:
             return d  # never merge into a source root
-        if DISC.match(b) or TRANSPARENT.match(b):
+        if DISC.match(b) or DISC_END.search(b) or TRANSPARENT.match(b):
             d = parent
             continue
         return d
 
-NOISE = re.compile(r'\b(cd|disc|disk|part|teil|track|chapter|kapitel|ch|pt|d)\s*[\-_\.#]?\s*\d+(\s*(of|von)\s*\d+)?\b|\(?\s*unabridged\s*\)?|\(?\s*ungek(ü|ue)rzt\s*\)?|\[[^\]]*\]|\d+|[^\w]+', re.I)
+# strip disc/part/track markers and edition noise but KEEP other numbers (book 1 vs book 2 must stay apart)
+NOISE = re.compile(r'\b(cd|disc|disk|part|teil|track|chapter|kapitel|ch|pt|d)\s*[\-_\.#]?\s*\d+(\s*(of|von|/)\s*\d+)?\b|\(\s*\d+\s*(of|von|/)\s*\d+\s*\)|\b\d+\s*(of|von)\s*\d+\b|\(?\s*unabridged\s*\)?|\(?\s*ungek(ü|ue)rzt\s*\)?|\[[^\]]*\]|[^\w]+', re.I)
 def key(s):
     s = nfc(s or "").lower()
     s = NOISE.sub(" ", s)
     return " ".join(s.split())
+
+def nodigits(k):
+    return " ".join(re.sub(r'\d+', ' ', k).split())
+
+DISC_SIZED = 2.5 * 3600   # clusters this short that differ only by a number are discs of one book
 
 def tags(p):
     t = {}
@@ -65,6 +74,7 @@ for f in files:
     containers[c].append(f)
 
 units = []
+merged_into = []
 for c, fl in containers.items():
     fl.sort(key=lambda f: f["path"].lower())
     # cluster by album tag key, else filename key
@@ -81,10 +91,44 @@ for c, fl in containers.items():
         m4bs = [f for f in fl if f["ext"] in (".m4b",)]
         if len(long_files) < 2 and len(m4bs) < 2:
             clusters = collections.OrderedDict([("~all", fl)])
+    # merge clusters that differ only by a number when they are disc-sized ("Title 01", "Title 02"...)
+    if len(clusters) > 1:
+        bynd = collections.OrderedDict()
+        for k, v in clusters.items():
+            bynd.setdefault(nodigits(k), []).append((k, v))
+        merged = collections.OrderedDict()
+        for nd, group in bynd.items():
+            durs = sorted(sum(x["dur"] for x in v) for _, v in group)
+            median = durs[len(durs) // 2]
+            if len(group) > 1 and median < DISC_SIZED and nd:
+                merged[group[0][0]] = sorted([f for _, v in group for f in v], key=lambda f: f["path"].lower())
+            else:
+                for k, v in group: merged[k] = v
+        clusters = merged
+    # small clusters living in the same directories as the main book (untagged discs, truncated
+    # album tags, intro/outro tracks) belong to that book. Nothing is ever dropped.
+    changed = True
+    while len(clusters) > 1 and changed:
+        changed = False
+        dur = {k: sum(x["dur"] for x in v) for k, v in clusters.items()}
+        main = max(dur, key=dur.get)
+        mdirs = {os.path.dirname(x["path"]) for x in clusters[main]}
+        for k in list(clusters):
+            if k == main: continue
+            kd = {os.path.dirname(x["path"]) for x in clusters[k]}
+            big = sum(1 for kk, dd in dur.items() if kk != k and dd > 3 * 3600)
+            # only inside single-book folders; collection folders are resolved after identification
+            same_book = big <= 1 and (k.startswith("~") or
+                difflib.SequenceMatcher(None, k, main).ratio() > 0.8 and re.findall(r'\d+', k) == re.findall(r'\d+', main))
+            if same_book and dur[k] < min(3 * 3600, 0.25 * dur[main]) and kd <= mdirs:
+                merged_into.append((c, k, main, len(clusters[k])))
+                clusters[main] = sorted(clusters[main] + clusters.pop(k), key=lambda f: f["path"].lower())
+                changed = True
+                break
     units.append(dict(container=c, src=fl[0]["src"], nclusters=len(clusters),
         clusters=[dict(key=k, files=[x["path"] for x in v], dur=sum(x["dur"] for x in v),
                        n=len(v), albums=sorted({x["tags"].get("album", "") for x in v})[:5]) for k, v in clusters.items()]))
 
-json.dump(dict(units=units, files={f["path"]: f for f in files}), open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
+json.dump(dict(units=units, merged_into=merged_into, files={f["path"]: f for f in files}), open(OUT, "w", encoding="utf-8"), ensure_ascii=False)
 print("files", len(files), "containers", len(units), "multi-cluster containers", sum(1 for u in units if u["nclusters"] > 1),
-      "clusters", sum(u["nclusters"] for u in units), "bad files", sum(1 for f in files if f["bad"]))
+      "clusters", sum(u["nclusters"] for u in units), "bad files", sum(1 for f in files if f["bad"]), "small clusters merged into main book", len(merged_into))
