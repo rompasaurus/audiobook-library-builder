@@ -10,3 +10,7 @@ testout/
 remote-scripts/token.txt
 remote-scripts/server.txt
 remote-scripts/repo.txt
+
+# Recommendations: the data is committed, the list of your own books is not
+!recommendations/data/*.jsonl
+recommendations/owned_books.txt

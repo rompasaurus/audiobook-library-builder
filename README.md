@@ -115,6 +115,29 @@ Audiobooks Proper/
 Optional suffixes before the narrator: `(Abridged)`, `[INCOMPLETE]`; a second recording that would get the
 same name is labelled `[Alternate 16.8h]`.
 
+## What to listen to next (`recommendations/`)
+
+[`recommendations/audiobook-recommendations.md`](recommendations/audiobook-recommendations.md) is a guide to
+1,400 critically acclaimed books that were not yet in the library when it was made:
+
+- 1,000 books across 17 genres, from classic fiction to history, science, true crime and humor;
+- 200 more fantasy and 200 more science fiction picks, none of them repeating the main list.
+
+Each entry has the year, the book's real prizes and best-of-list placements, a 0–100 score from a published
+rubric (acclaim, influence, endurance, audio experience, listening reward), an overview, a reason to listen, and
+Goodreads, Audible and Wikipedia search links. The guide also has a table of contents and a top-50 list.
+
+```
+cd recommendations
+python recs.py owned     # owned_books.txt from the build plan (kept out of git: it lists your library)
+python recs.py check     # validates data/*.jsonl: fields, score ranges, owned books, duplicates, counts
+python recs.py build     # writes audiobook-recommendations.md
+```
+
+The rubric and the data format are in [`recommendations/BRIEF.md`](recommendations/BRIEF.md). The entries were
+written by AI agents following that brief. Acclaim claims, narrators and audiobook availability were checked
+against the agents' knowledge and, where uncertain, web searches. Check the links before buying.
+
 ## Requirements
 
 - Python 3.11+, `pip install -r requirements.txt`
