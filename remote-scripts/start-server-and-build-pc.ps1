@@ -7,6 +7,13 @@ $Repo    = "C:\CodingProjects\audiobook-library-builder"
 $Work    = "C:\AudiobookWork"
 $Workers = 12          # books this PC builds in parallel
 
+if ($env:COMPUTERNAME -ne "DOOKINTEL" -or -not (Test-Path "$Repo\server.py")) {
+    Write-Host ""
+    Write-Host "This script is only for dookintel (the PC with the audiobook drive) - this is $env:COMPUTERNAME."
+    Write-Host "To help with the conversion from this computer, double-click 'Windows - start worker.cmd' instead."
+    exit 1
+}
+
 function Test-PythonScriptRunning($script) {
     [bool](Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
            Where-Object { $_.CommandLine -like "*$script*" })

@@ -34,7 +34,10 @@ import build
 from config import WORK, TMP, PLAN, BUILD_DB
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-BUNDLE = ["build.py", "config.py", "worker.py"]        # files a worker may download (its program code)
+# Files a worker may download (its program code and start scripts): name -> path in the repo
+BUNDLE = {"build.py": "build.py", "config.py": "config.py", "worker.py": "worker.py",
+          "run-worker-mac.sh": os.path.join("remote-scripts", "run-worker-mac.sh"),
+          "run-worker-windows.ps1": os.path.join("remote-scripts", "run-worker-windows.ps1")}
 TOKEN_FILE = os.path.join(WORK, "remote_token.txt")
 UPLOADS = os.path.join(TMP, "remote")
 STALE_AFTER = 30 * 60          # a remote claim without heartbeat for 30 min is given back
@@ -225,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         p = self.parts()
         try:
             if len(p) == 2 and p[0] == "bundle" and p[1] in BUNDLE:
-                return self.reply_file(os.path.join(REPO, p[1]))
+                return self.reply_file(os.path.join(REPO, BUNDLE[p[1]]))
             if len(p) == 3 and p[0] == "file" and self.book_id_ok(p[1]):
                 files = PLAN_BY_ID[p[1]]["files"]
                 n = int(p[2])
