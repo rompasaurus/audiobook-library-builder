@@ -275,20 +275,23 @@ excellent with strong acclaim, and 60–69 is very good with real recognition.
 6. Within a section, books are ranked by score (ties by year)."""
 
 
+PART_TITLES = {"Fiction": "Part 1 — Fiction", "Nonfiction": "Part 2 — Nonfiction",
+               "Extra": "Part 3 — 400 Extra Fantasy & Science Fiction Picks"}
+GUIDE_DIR = os.path.join(HERE, "guide")      # the same guide split into one file per section (for GitHub)
+INDEX = os.path.join(HERE, "README.md")      # contents, rubric and top 50 for the split guide
+
+
 def anchor(key):
     return f"sec-{key}"
 
 
-def build():
-    entries, errors = load_entries()
-    if errors:
-        print("\n".join(errors))
-        sys.exit("fix the JSON errors first (python recs.py check)")
-    owned = load_owned()
-    chosen = select(entries, owned, report=lambda line: None)
-    for books in chosen.values():
-        books.sort(key=lambda b: (-sum(b["scores"].values()), b["year"]))
+def section_file(key):
+    number = [k for k, *_ in SECTIONS].index(key) + 1
+    return f"{number:02d}-{key}.md"
 
+
+def front_matter(chosen, owned, link):
+    """Title, introduction, contents, rubric and top 50. link(key) gives the link target of a section."""
     main_total = sum(len(chosen[k]) for k, *_, part in SECTIONS if part != "Extra")
     total = sum(len(b) for b in chosen.values())
     out = [
@@ -306,14 +309,12 @@ def build():
         "- [How books were chosen: the rubric](#rubric)",
         "- [Start here: the 50 highest-scoring picks](#top-50)",
     ]
-    part_titles = {"Fiction": "Part 1 — Fiction", "Nonfiction": "Part 2 — Nonfiction",
-                   "Extra": "Part 3 — 400 Extra Fantasy & Science Fiction Picks"}
     current = None
     for key, title, _, part in SECTIONS:
         if part != current:
-            out.append(f"- **{part_titles[part]}**")
+            out.append(f"- **{PART_TITLES[part]}**")
             current = part
-        out.append(f"  - [{title}](#{anchor(key)}) ({len(chosen[key])})")
+        out.append(f"  - [{title}]({link(key)}) ({len(chosen[key])})")
     out += ["- [Notes and sources](#notes)", "",
             '<a id="rubric"></a>', "", "## How books were chosen: the rubric", "",
             RUBRIC.format(owned=len(owned)), ""]
@@ -326,13 +327,45 @@ def build():
     for number, book in enumerate(top, 1):
         section_title = SECTION_BY_KEY[book["section"]][0]
         out.append(f"| {number} | **{cell(book['title'])}** — {cell(book['author'])} | {year_text(book['year'])} | "
-                   f"[{section_title}](#{anchor(book['section'])}) | {sum(book['scores'].values())} |")
+                   f"[{section_title}]({link(book['section'])}) | {sum(book['scores'].values())} |")
     out.append("")
+    return out
 
+
+NOTES = ['<a id="notes"></a>', "", "## Notes and sources", "",
+         "- Acclaim facts (prizes, shortlists, critics' lists) come from the published records of those prizes "
+         "and lists. Check the Wikipedia link for any entry before relying on a detail.",
+         "- Narrators are named only where well established. Many books have several recordings; the Audible "
+         "link shows the current editions, and narrator samples help pick between them.",
+         "- The links are searches, so they always work even if a store's page for the book moves.",
+         "- The data behind this guide is in `recommendations/data` (`*.jsonl`), and the rubric and data "
+         "format are in `recommendations/BRIEF.md`. To rebuild after editing the data, run "
+         "`python recs.py build` in `recommendations`.", ""]
+
+
+def write_lines(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"wrote {path}")
+
+
+def build():
+    """Writes the whole guide as one file (OUTPUT), and again split by section (INDEX + GUIDE_DIR)."""
+    entries, errors = load_entries()
+    if errors:
+        print("\n".join(errors))
+        sys.exit("fix the JSON errors first (python recs.py check)")
+    owned = load_owned()
+    chosen = select(entries, owned, report=lambda line: None)
+    for books in chosen.values():
+        books.sort(key=lambda b: (-sum(b["scores"].values()), b["year"]))
+
+    # 1. One file with everything.
+    out = front_matter(chosen, owned, link=lambda key: f"#{anchor(key)}")
     current = None
     for key, title, target, part in SECTIONS:
         if part != current:
-            out += [f"# {part_titles[part]}", ""]
+            out += [f"# {PART_TITLES[part]}", ""]
             current = part
         books = chosen[key]
         out += [f'<a id="{anchor(key)}"></a>', "", f"## {title}", "",
@@ -340,19 +373,20 @@ def build():
                 ""]
         out += table(books)
         out.append("")
+    write_lines(OUTPUT, out + NOTES)
 
-    out += ['<a id="notes"></a>', "", "## Notes and sources", "",
-            "- Acclaim facts (prizes, shortlists, critics' lists) come from the published records of those prizes "
-            "and lists. Check the Wikipedia link for any entry before relying on a detail.",
-            "- Narrators are named only where well established. Many books have several recordings; the Audible "
-            "link shows the current editions, and narrator samples help pick between them.",
-            "- The links are searches, so they always work even if a store's page for the book moves.",
-            "- The data behind this guide is in `recommendations/data` (`*.jsonl`), and the rubric and data "
-            "format are in `recommendations/BRIEF.md`. To rebuild after editing the data, run "
-            "`python recs.py build` in `recommendations`.", ""]
-    with open(OUTPUT, "w", encoding="utf-8") as f:
-        f.write("\n".join(out))
-    print(f"wrote {OUTPUT}: {total} books")
+    # 2. The same guide split up: README.md (contents, rubric, top 50) and guide/NN-<section>.md.
+    #    GitHub does not display markdown files over 1 MB, and the single file is bigger than that.
+    os.makedirs(GUIDE_DIR, exist_ok=True)
+    write_lines(INDEX, front_matter(chosen, owned, link=lambda key: f"guide/{section_file(key)}") + NOTES)
+    for key, title, target, part in SECTIONS:
+        books = chosen[key]
+        lines = [f"# {title}", "",
+                 f"[← Contents, rubric and top 50](../README.md) · {PART_TITLES[part]} · "
+                 f"{len(books)} books, ranked by score.", ""]
+        write_lines(os.path.join(GUIDE_DIR, section_file(key)), lines + table(books) + [""])
+
+    print(f"{sum(len(b) for b in chosen.values())} books")
     for key, title, target, _ in SECTIONS:
         if len(chosen[key]) < target:
             print(f"  {key}: {len(chosen[key])} of {target}")
