@@ -111,6 +111,17 @@ def main():
     print(f"staging into {STAGE} (remote ahead {args.remote_ahead_gb} GB, local ahead {args.local_ahead_gb} GB, "
           f"max {args.max_gb} GB)", flush=True)
 
+    # A staged copy made before the plan was changed (files re-sorted, added or removed) is out of date:
+    # build.staged_copy() would ignore it anyway, so remove it and let it be staged again in the current order.
+    for entry in os.scandir(STAGE):
+        marker = os.path.join(entry.path, "complete.json")
+        if entry.is_dir() and entry.name in plan_by_id and os.path.exists(marker):
+            with open(marker, encoding="utf-8") as fh:
+                staged_files = json.load(fh).get("files")
+            if staged_files != plan_by_id[entry.name]["files"]:
+                print(f"out of date (plan changed since it was staged): {plan_by_id[entry.name]['out_name']}", flush=True)
+                remove_staged(entry.path)
+
     could_not_stage = set()                     # these are simply read from the HDD by the build
     while True:
         status = statuses()

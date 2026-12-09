@@ -2,6 +2,7 @@
 
     python validate.py                     structure + tags of every built book
     python validate.py --content           + audio content check against the original source files
+    python validate.py --full              + find every source file in the book (no gaps, nothing missing)
     python validate.py --decode            + decode every book completely (finds corrupt audio frames)
     python validate.py --worker laptop     only books built by computers whose name contains this
     python validate.py --threads 6
@@ -11,6 +12,8 @@ Checks per book
              chapters: count as recorded, all titled, in order, no overlaps/gaps > 1 s, cover the whole file
   tags       title / author / narrator as in the plan, media kind = audiobook, cover art embedded,
              folder name and cover.jpg as planned
+  order      track/disc tags and numbered chapter titles agree with the file order; no numbered file missing
+  full       (--full) EVERY source file is found in the book exactly where the files before it end
   content    for the first, middle and last source file: a 3-second sample of the ORIGINAL file must be found
              in the finished book at the expected position (normalised cross-correlation >= 0.8).
              That proves the right audio is in the book, in the right order, aligned with the chapters.
@@ -51,10 +54,13 @@ def ffprobe(path):
     return json.loads(result.stdout.decode("utf-8", "replace") or "{}")
 
 
-def source_duration(path, catalog):
+def source_probe(path, catalog):
     row = catalog.execute("SELECT probe FROM files WHERE path = ?", (path,)).fetchone()
-    probe = json.loads(row[0]) if row and row[0] else ffprobe(path)
-    return float(probe.get("format", {}).get("duration") or 0)
+    return json.loads(row[0]) if row and row[0] else ffprobe(path)
+
+
+def source_duration(path, catalog):
+    return float(source_probe(path, catalog).get("format", {}).get("duration") or 0)
 
 
 # ================================================================ structure + tags
@@ -205,6 +211,174 @@ def item_out(item):
     return os.path.join(item["out_dir"], item["out_name"])
 
 
+# ================================================================ order (does not trust the plan's sorting)
+
+def numbers_in(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text))
+
+
+def tag_number(tags, key):
+    """Tag value '3/12' -> (3, 12). Missing or unreadable -> (None, None)."""
+    for name, value in (tags or {}).items():
+        if name.lower() == key:
+            match = re.match(r"\s*(\d+)(?:\s*/\s*(\d+))?", str(value))
+            if match:
+                return int(match.group(1)), int(match.group(2)) if match.group(2) else None
+    return None, None
+
+
+def check_order(item, chapters, catalog):
+    """Three independent hints that files are in the wrong order or that a source file is missing.
+    Problems start with 'order?' or 'source gap?' because tags and names can themselves be wrong: read them."""
+    files = item["files"]
+    problems = []
+
+    # 1. Track/disc tags of the source files must give the same order as the plan.
+    tags = [source_probe(f, catalog).get("format", {}).get("tags") or {} for f in files]
+    pairs = [(tag_number(t, "disc")[0] or 0, tag_number(t, "track")[0]) for t in tags]
+    if len(files) > 1 and all(track is not None for _, track in pairs) and len(set(pairs)) == len(pairs):
+        for k in range(1, len(pairs)):
+            if pairs[k] < pairs[k - 1]:
+                problems.append(f"order? file {k + 1} '{os.path.basename(files[k])}' has disc/track {pairs[k]}"
+                                f" but comes after {pairs[k - 1]}")
+                break
+
+    # 1b. Track tags 'n/total': a disc with fewer files than its total may be missing a file.
+    per_disc = collections.defaultdict(lambda: [0, None])
+    for f, t in zip(files, tags):
+        track, total = tag_number(t, "track")
+        if track is not None and total:
+            key = (os.path.dirname(f), tag_number(t, "disc")[0] or 0)
+            per_disc[key][0] += 1
+            per_disc[key][1] = max(per_disc[key][1] or 0, total)
+    for (folder, disc), (count, total) in per_disc.items():
+        if 1 < count < total:
+            problems.append(f"source gap? {os.path.basename(folder)} disc {disc}: {count} files but tags say {total}")
+
+    # 2. Numbered file names with a number missing in between (grouped by folder and the numbers before the last).
+    groups = collections.defaultdict(list)
+    for f in files:
+        numbers = numbers_in(os.path.splitext(os.path.basename(f))[0])
+        if numbers:
+            groups[(os.path.dirname(f), numbers[:-1])].append(numbers[-1])
+    for (folder, _), numbers in groups.items():
+        if len(numbers) >= 3 and len(set(numbers)) == len(numbers) and min(numbers) <= 1:
+            missing = sorted(set(range(min(numbers), max(numbers) + 1)) - set(numbers))
+            if missing and len(missing) <= len(numbers) // 2:
+                problems.append(f"source gap? {os.path.basename(folder)}: file number(s) {missing[:10]} missing")
+
+    # 3. Numbered chapter titles must not go backwards ('Chapter 10' then 'Chapter 2'; a restart at 1 is fine).
+    titles = [((c.get("tags") or {}).get("title") or "") for c in chapters]
+    numbers = [numbers_in(t) for t in titles]
+    if len(titles) >= 3 and sum(1 for n in numbers if n) >= 0.8 * len(titles):
+        for k in range(1, len(titles)):
+            if numbers[k] and numbers[k - 1] and numbers[k] < numbers[k - 1] and numbers[k][-1] > 1:
+                problems.append(f"order? chapter '{titles[k]}' comes after '{titles[k - 1]}'")
+                break
+    return problems
+
+
+# ================================================================ every file (--full)
+
+def pcm_from_start(path, seconds):
+    """First `seconds` of a source file, decoded from the very start: seeking in VBR MP3s without an index can land
+    somewhere else, which would make a correct book look wrong."""
+    result = run(["ffmpeg", "-v", "error", "-i", path, "-t", f"{seconds:.3f}",
+                  "-map", "0:a:0", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"])
+    return np.frombuffer(result.stdout, dtype=np.int16).astype(np.float64)
+
+
+def loud_sample(path, length):
+    """(offset, 3-second sample) from the start of a source file, skipping silence. None if too short or silent."""
+    if length < NEEDLE_SECONDS + 2:
+        return None
+    audio = pcm_from_start(path, min(length, 50.0))
+    n = int(NEEDLE_SECONDS * SAMPLE_RATE)
+    for offset in (min(20.0, 0.3 * length), min(32.0, 0.55 * length), min(44.0, 0.8 * length)):
+        needle = audio[int(offset * SAMPLE_RATE):int(offset * SAMPLE_RATE) + n]
+        if len(needle) == n and np.sqrt(np.mean(needle ** 2)) > 150:
+            return offset, needle
+    return None
+
+
+def locate(book, needle, expected, window):
+    """Search the book from expected-window to expected+window -> (score, position of the sample in the book)."""
+    start = max(0.0, expected - window)
+    haystack = pcm(book, start, 2 * window + NEEDLE_SECONDS)
+    score, found_at = find_sample(needle, haystack)
+    return score, start + found_at
+
+
+def check_every_file(item, chapters, duration, catalog):
+    """Find every source file in the book, one after the other.
+    Each file must start exactly where the files before it end. That proves no file is missing, doubled, out of
+    order or cut short, and that the book does not stop early. Positions come from the last file found plus the
+    lengths of the files since then; header lengths are replaced by exact (packet) lengths whenever they disagree."""
+    files = item["files"]
+    book = item_out(item)
+    lengths = [source_duration(f, catalog) for f in files]
+    measured = set()
+    problems, notes = [], []
+
+    def measure(indexes):
+        for j in indexes:
+            if j not in measured:
+                measured.add(j)
+                exact = packet_seconds(files[j])
+                if exact is not None:
+                    lengths[j] = exact
+
+    starts = {}          # file index -> where it starts in the book (found)
+    last = None          # index of the last file found
+
+    def expected_start(k):
+        return sum(lengths[:k]) if last is None else starts[last] + sum(lengths[last:k])
+
+    def since_last(k):
+        return range(0 if last is None else last, k)
+
+    for k, path in enumerate(files):
+        name = os.path.basename(path)
+        sample = loud_sample(path, lengths[k])
+        if sample is None:
+            notes.append(f"file {k + 1}: too short or silent to sample")
+            continue
+        offset, needle = sample
+        tolerance = 1.0 + 0.05 * len(since_last(k))
+        score, found_at = locate(book, needle, expected_start(k) + offset, SEARCH_SECONDS)
+        if score < MATCH_THRESHOLD or abs(found_at - offset - expected_start(k)) > tolerance:
+            measure(since_last(k))                      # header lengths can be far off for VBR MP3s
+            score, found_at = locate(book, needle, expected_start(k) + offset, SEARCH_SECONDS)
+        if score < MATCH_THRESHOLD:
+            score, found_at = locate(book, needle, expected_start(k) + offset, 120.0)   # misplaced?
+        if score < MATCH_THRESHOLD:
+            problems.append(f"file {k + 1} '{name}': not found near {expected_start(k):.0f}s (best match {score:.2f})")
+            continue
+        start = found_at - offset
+        if abs(start - expected_start(k)) > tolerance:
+            problems.append(f"file {k + 1} '{name}': starts at {start:.1f}s, expected {expected_start(k):.1f}s"
+                            f" ({start - expected_start(k):+.1f}s of audio missing or extra before it)")
+        starts[k] = start
+        last = k
+
+    if last is not None:
+        tail, needed = duration - starts[last], sum(lengths[last:])
+        if abs(tail - needed) > 1.0 + 0.05 * (len(files) - last):
+            measure(range(last, len(files)))
+            needed = sum(lengths[last:])
+            if abs(tail - needed) > 1.0 + 0.05 * (len(files) - last):
+                problems.append(f"after file {last + 1} the book has {tail:.1f}s but the sources have {needed:.1f}s"
+                                f" ({tail - needed:+.1f}s)")
+    if len(chapters) == len(files):
+        for k, start in starts.items():
+            chapter_start = float(chapters[k]["start_time"])
+            if abs(chapter_start - start) > 1.0:
+                problems.append(f"chapter {k + 1} starts {chapter_start - start:+.1f}s away from its file")
+                break
+    notes.append(f"found {len(starts)} of {len(files)} files")
+    return problems, notes
+
+
 def check_decode(path):
     result = run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "null", "-"])
     errors = result.stderr.decode("utf-8", "replace").strip()
@@ -221,8 +395,12 @@ def validate(item, record, args):
         probe = ffprobe(record["out"])
         problems, duration, chapters = check_structure(item, record, probe)
         problems += check_tags(item, record)
+        problems += check_order(item, chapters, catalog)
         notes = []
-        if args.content:
+        if args.full:
+            content_problems, notes = check_every_file(item, chapters, duration, catalog)
+            problems += content_problems
+        elif args.content:
             content_problems, notes = check_content(item, chapters, catalog)
             problems += content_problems
         if args.decode:
@@ -237,7 +415,10 @@ def validate(item, record, args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--content", action="store_true", help="compare audio samples with the source files")
+    ap.add_argument("--full", action="store_true", help="find EVERY source file in the book (instead of 3)")
     ap.add_argument("--decode", action="store_true", help="fully decode every book")
+    ap.add_argument("--ids", help="only the plan ids listed in this file (one per line)")
+    ap.add_argument("--report", default=REPORT, help=f"where to write the CSV (default {REPORT})")
     ap.add_argument("--worker", help="only books built by computers whose name contains this text")
     ap.add_argument("--threads", type=int, default=6)
     args = ap.parse_args()
@@ -252,9 +433,14 @@ def main():
     def computer(record):
         return (record["info"].get("worker") or "local").split("/")[0].replace("remote:", "")
 
+    wanted = None
+    if args.ids:
+        with open(args.ids, encoding="utf-8") as fh:
+            wanted = {line.strip() for line in fh if line.strip()}
     todo = [(plan[i], r) for i, r in done if i in plan
-            and (not args.worker or args.worker.lower() in computer(r).lower())]
-    print(f"validating {len(todo)} books (content={args.content}, decode={args.decode})", flush=True)
+            and (not args.worker or args.worker.lower() in computer(r).lower())
+            and (wanted is None or i in wanted)]
+    print(f"validating {len(todo)} books (content={args.content}, full={args.full}, decode={args.decode})", flush=True)
 
     summary = collections.defaultdict(collections.Counter)
     rows = []
@@ -272,14 +458,14 @@ def main():
             if n % 50 == 0:
                 print(f"  {n}/{len(todo)} checked", flush=True)
 
-    with open(REPORT, "w", newline="", encoding="utf-8-sig") as fh:
+    with open(args.report, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["computer"])
         writer.writeheader()
         writer.writerows(sorted(rows, key=lambda r: (r["result"] == "ok", r["computer"], r["book"])))
     print("\nResult per computer:")
     for who, counts in sorted(summary.items()):
         print(f"  {who:22} ok {counts['ok']:5}   problems {counts['PROBLEM']:4}")
-    print(f"details: {REPORT}")
+    print(f"details: {args.report}")
 
 
 if __name__ == "__main__":

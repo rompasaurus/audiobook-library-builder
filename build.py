@@ -127,14 +127,19 @@ def staged_name(n, source_path):
 
 def staged_copy(item):
     """Paths of this book's source files on the staging SSD (made by stage.py), or None if the book is not
-    completely staged. 'complete.json' is written only after every file was copied and size-checked."""
+    completely staged. 'complete.json' is written only after every file was copied and size-checked.
+    The staged files are numbered 0000, 0001, ... in the order the plan had WHEN THEY WERE COPIED, so the copy is
+    only used if that file list is exactly the plan's current one (after the plan is re-sorted it no longer is)."""
     folder = os.path.join(STAGE, item["id"])
     marker = os.path.join(folder, "complete.json")
     if not os.path.exists(marker):
         return None
     try:
         with open(marker, encoding="utf-8") as fh:
-            sizes = json.load(fh)["sizes"]
+            staged = json.load(fh)
+        if staged.get("files") != item["files"]:
+            return None
+        sizes = staged["sizes"]
         files = [os.path.join(folder, staged_name(n, f)) for n, f in enumerate(item["files"])]
         if len(sizes) == len(files) and all(os.path.getsize(f) == s for f, s in zip(files, sizes)):
             return files
