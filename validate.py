@@ -233,48 +233,80 @@ def check_order(item, chapters, catalog):
     files = item["files"]
     problems = []
 
-    # 1. Track/disc tags of the source files must give the same order as the plan.
-    tags = [source_probe(f, catalog).get("format", {}).get("tags") or {} for f in files]
-    pairs = [(tag_number(t, "disc")[0] or 0, tag_number(t, "track")[0]) for t in tags]
-    if len(files) > 1 and all(track is not None for _, track in pairs) and len(set(pairs)) == len(pairs):
-        for k in range(1, len(pairs)):
-            if pairs[k] < pairs[k - 1]:
-                problems.append(f"order? file {k + 1} '{os.path.basename(files[k])}' has disc/track {pairs[k]}"
-                                f" but comes after {pairs[k - 1]}")
-                break
-
-    # 1b. Track tags 'n/total': a disc with fewer files than its total may be missing a file.
-    per_disc = collections.defaultdict(lambda: [0, None])
-    for f, t in zip(files, tags):
-        track, total = tag_number(t, "track")
-        if track is not None and total:
-            key = (os.path.dirname(f), tag_number(t, "disc")[0] or 0)
-            per_disc[key][0] += 1
-            per_disc[key][1] = max(per_disc[key][1] or 0, total)
-    for (folder, disc), (count, total) in per_disc.items():
-        if 1 < count < total:
-            problems.append(f"source gap? {os.path.basename(folder)} disc {disc}: {count} files but tags say {total}")
-
-    # 2. Numbered file names with a number missing in between (grouped by folder and the numbers before the last).
-    groups = collections.defaultdict(list)
+    tags = {f: source_probe(f, catalog).get("format", {}).get("tags") or {} for f in files}
+    folders = collections.defaultdict(list)            # folder -> its files, in plan order
     for f in files:
-        numbers = numbers_in(os.path.splitext(os.path.basename(f))[0])
-        if numbers:
-            groups[(os.path.dirname(f), numbers[:-1])].append(numbers[-1])
-    for (folder, _), numbers in groups.items():
-        if len(numbers) >= 3 and len(set(numbers)) == len(numbers) and min(numbers) <= 1:
-            missing = sorted(set(range(min(numbers), max(numbers) + 1)) - set(numbers))
-            if missing and len(missing) <= len(numbers) // 2:
-                problems.append(f"source gap? {os.path.basename(folder)}: file number(s) {missing[:10]} missing")
+        folders[os.path.dirname(f)].append(f)
 
-    # 3. Numbered chapter titles must not go backwards ('Chapter 10' then 'Chapter 2'; a restart at 1 is fine).
+    def file_numbers(folder_files):
+        """Numbers in each file name, minus the leading numbers all files share ('dw16_06 ...' -> (6, ...))."""
+        numbers = [numbers_in(os.path.splitext(os.path.basename(f))[0]) for f in folder_files]
+        common = 0
+        while all(len(n) > common + 1 for n in numbers) and len({n[common] for n in numbers}) == 1:
+            common += 1
+        return [n[common:] for n in numbers]
+
+    for folder, folder_files in folders.items():
+        name = os.path.basename(folder)
+        folder_tags = [tags[f] for f in folder_files]
+
+        # 1. One album, every file tagged, no repeats: the track tags must give the plan's order.
+        albums = {next((v for k, v in t.items() if k.lower() == "album"), None) for t in folder_tags}
+        pairs = [(tag_number(t, "disc")[0] or 0, tag_number(t, "track")[0]) for t in folder_tags]
+        if (len(folder_files) > 2 and len(albums) == 1 and None not in albums
+                and all(track is not None for _, track in pairs) and len(set(pairs)) == len(pairs)):
+            for k in range(1, len(pairs)):
+                if pairs[k] < pairs[k - 1]:
+                    problems.append(f"order? {name}: '{os.path.basename(folder_files[k])}' has disc/track {pairs[k]}"
+                                    f" but comes after {pairs[k - 1]}")
+                    break
+
+        # 2. Numbered file names: a number missing in between = a file missing from the download.
+        numbers = file_numbers(folder_files)
+        if len(folder_files) >= 3 and all(numbers):
+            firsts = [n[0] for n in numbers]
+            if len(set(firsts)) == len(firsts):
+                sequences = [firsts]                            # '01 ...', '02 ...'
+            else:                                               # 'CD01_01', 'CD01_02', 'CD02_01' ...
+                by_first = collections.defaultdict(list)
+                for n in numbers:
+                    if len(n) > 1:
+                        by_first[n[0]].append(n[1])
+                sequences = list(by_first.values())
+            present = set(firsts)
+            for sequence in sequences:
+                if len(sequence) >= 3 and len(set(sequence)) == len(sequence) and min(sequence) <= 1:
+                    missing = sorted(set(range(min(sequence), max(sequence) + 1)) - set(sequence))
+                    if missing and len(missing) <= len(sequence) // 2:
+                        problems.append(f"source gap? {name}: file number(s) {missing[:10]} missing")
+        else:
+            present = set()
+
+        # 3. Track tags 'n/total' (per disc): numbers up to the total that neither a tag nor a file name has.
+        per_disc = collections.defaultdict(lambda: [set(), 0])
+        for f, t in zip(folder_files, folder_tags):
+            track, total = tag_number(t, "track")
+            disc = tag_number(t, "disc")[0] or 0
+            if track is not None:
+                per_disc[disc][0].add(track)
+            per_disc[disc][1] = max(per_disc[disc][1], total or 0)
+        if len(per_disc) == 1:                                  # one disc per folder: file names count too
+            next(iter(per_disc.values()))[0].update(present)
+        for disc, (tracks, total) in per_disc.items():
+            missing = [n for n in range(1, total + 1) if n not in tracks]
+            # more than half missing = a story taken out of a bigger collection, not a missing file
+            if missing and len(missing) <= total / 2 and len(tracks) > 1:
+                problems.append(f"source gap? {name} disc {disc}: track(s) {missing[:10]} of {total} missing")
+
+    # 4. Numbered chapter titles of the same pattern must not go backwards ('Chapter 41' then 'Chapter 15');
+    #    a restart at 1 or a change of pattern ('Chapter 8' -> 'Part 2') is fine.
     titles = [((c.get("tags") or {}).get("title") or "") for c in chapters]
-    numbers = [numbers_in(t) for t in titles]
-    if len(titles) >= 3 and sum(1 for n in numbers if n) >= 0.8 * len(titles):
-        for k in range(1, len(titles)):
-            if numbers[k] and numbers[k - 1] and numbers[k] < numbers[k - 1] and numbers[k][-1] > 1:
-                problems.append(f"order? chapter '{titles[k]}' comes after '{titles[k - 1]}'")
-                break
+    for k in range(1, len(titles)):
+        before, after = numbers_in(titles[k - 1]), numbers_in(titles[k])
+        same_pattern = re.sub(r"\d+", "#", titles[k]) == re.sub(r"\d+", "#", titles[k - 1])
+        if same_pattern and before and after and after < before and after[-1] > 1:
+            problems.append(f"order? chapter '{titles[k]}' comes after '{titles[k - 1]}'")
+            break
     return problems
 
 
