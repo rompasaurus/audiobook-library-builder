@@ -64,6 +64,12 @@ def run(cmd):
     return subprocess.run(cmd, capture_output=True, creationflags=NO_CONSOLE_WINDOW)
 
 
+def emit_progress(callback, phase, **details):
+    """Optional per-build observer; no shared callback or global progress state."""
+    if callback is not None:
+        callback(dict(phase=phase, **details))
+
+
 def ffprobe(path):
     result = run(["ffprobe", "-v", "error", "-print_format", "json",
                   "-show_format", "-show_streams", "-show_chapters", path])
@@ -304,10 +310,12 @@ def encode_settings(probes):
     return sample_rate, channel_count, bitrate
 
 
-def encode_to_aac(files, probes, out_audio, names, log):
+def encode_to_aac(files, probes, out_audio, names, log, progress_callback=None):
     """Decode each file to PCM and feed them all, in order, into one AAC encoder."""
     sample_rate, channel_count, bitrate = encode_settings(probes)
     bytes_per_second = 2 * channel_count * sample_rate           # 16-bit PCM
+    estimated_seconds = sum(duration_of(probe) for probe in probes)
+    last_progress = time.monotonic()
 
     encoder = subprocess.Popen(
         ["ffmpeg", "-y", "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", str(channel_count), "-i", "pipe:0",
@@ -316,7 +324,7 @@ def encode_to_aac(files, probes, out_audio, names, log):
     encoder_errors = []
     threading.Thread(target=lambda: encoder_errors.append(encoder.stderr.read()), daemon=True).start()
 
-    chapters, written = [], 0
+    chapters, written, decoder = [], 0, None
     try:
         for i, (f, p) in enumerate(zip(files, probes)):
             decoder = subprocess.Popen(
@@ -331,6 +339,14 @@ def encode_to_aac(files, probes, out_audio, names, log):
             while chunk := decoder.stdout.read(READ_CHUNK):
                 encoder.stdin.write(chunk)
                 written += len(chunk)
+                now = time.monotonic()
+                if now - last_progress >= 1.0:
+                    done = written / bytes_per_second
+                    emit_progress(progress_callback, 'CONVERTING_M4B', done_seconds=done,
+                                  total_seconds=estimated_seconds, percent=min(99.9, 100*done/estimated_seconds) if estimated_seconds else None,
+                                  estimate=True, current_file=os.path.basename(f), source_index=i+1,
+                                  source_files=len(files), chapter_count=len(chapters), mode='encode')
+                    last_progress = now
             decoder.wait()
             reader.join()
 
@@ -345,9 +361,17 @@ def encode_to_aac(files, probes, out_audio, names, log):
             if reported and abs((end - start) - reported) > max(5, 0.03 * reported):
                 log.append(f"length differs from probe in {os.path.basename(f)}: probe {reported:.1f}s, decoded {end - start:.1f}s")
             chapters += chapters_for_file(p, start, end, names[i], len(chapters))
+            emit_progress(progress_callback, 'CONVERTING_M4B', done_seconds=end,
+                          total_seconds=estimated_seconds, percent=min(99.9, 100*end/estimated_seconds) if estimated_seconds else None,
+                          estimate=True, current_file=os.path.basename(f), source_index=i+1,
+                          source_files=len(files), chapter_count=len(chapters), mode='encode')
         encoder.stdin.close()
     except BaseException:
         encoder.kill()
+        encoder.wait()
+        if decoder is not None and decoder.poll() is None:
+            decoder.kill()
+            decoder.wait()
         raise
     encoder.wait()
     if encoder.returncode != 0:
@@ -464,11 +488,13 @@ def deliver(m4b_path, cover, item, log):
 
 # ================================================================ one book
 
-def make_book(item, workdir):
+def make_book(item, workdir, progress_callback=None):
     """Make and verify the finished .m4b inside workdir (nothing is delivered here).
     Returns (book_path, cover_path_or_None, info). Used by build() and by worker.py on other computers."""
     log = []
     files = item["files"]
+    emit_progress(progress_callback, 'CONVERTING_M4B', done_seconds=0, total_seconds=0,
+                  percent=None, estimate=True, step='Probing source files', source_files=len(files))
 
     probes = [ffprobe(f) for f in files]
     for f, p in zip(files, probes):
@@ -476,16 +502,22 @@ def make_book(item, workdir):
             raise RuntimeError(f"unreadable / no audio: {f}")
     original_names = item.get("source_names") or files          # workers store sources under short names
     names = chapter_names_from_tags(probes) or [chapter_name_from_filename(f, i + 1) for i, f in enumerate(original_names)]
+    estimated_seconds = sum(duration_of(probe) for probe in probes)
+    emit_progress(progress_callback, 'CONVERTING_M4B', done_seconds=0, total_seconds=estimated_seconds,
+                  percent=0, estimate=True, step='Preparing audio', source_files=len(files))
 
     audio = os.path.join(workdir, "audio.m4a")
     if can_remux(files, probes) and not item.get("force_encode"):
         chapters, expected_seconds = remux_aac(files, probes, audio, workdir, names)
         mode, settings = "copy", None
     else:
-        chapters, expected_seconds, settings = encode_to_aac(files, probes, audio, names, log)
+        chapters, expected_seconds, settings = encode_to_aac(files, probes, audio, names, log, progress_callback)
         mode = "encode"
 
     chapters = tidy_chapters(chapters)
+    emit_progress(progress_callback, 'CONVERTING_M4B', done_seconds=expected_seconds, total_seconds=expected_seconds,
+                  percent=100, estimate=False, step='Audio complete; adding chapters and tags',
+                  chapter_count=len(chapters), mode=mode)
     metadata_file = os.path.join(workdir, "chapters.txt")
     write_ffmetadata(chapters, metadata_file)
     book = os.path.join(workdir, "book.m4b")
@@ -498,20 +530,33 @@ def make_book(item, workdir):
 
     cover = prepare_cover(item, files, probes, workdir)
     write_tags(book, item["meta"], cover)
+    emit_progress(progress_callback, 'VALIDATING_M4B', done_seconds=0, total_seconds=expected_seconds,
+                  percent=0, estimate=False, step='Checking AAC, duration and chapter titles', chapter_count=len(chapters), mode=mode)
     actual_seconds, chapter_count = verify(book, expected_seconds, len(chapters))
+    emit_progress(progress_callback, 'VALIDATING_M4B', done_seconds=actual_seconds, total_seconds=expected_seconds,
+                  percent=100, estimate=False, step='Temporary M4B checks passed', chapter_count=chapter_count, mode=mode)
     info = dict(mode=mode, settings=settings, duration=round(actual_seconds, 1), expected=round(expected_seconds, 1),
-                chapters=chapter_count, files=len(files), size=os.path.getsize(book), cover=bool(cover), log=log)
+                chapters=chapter_count, files=len(files), size=os.path.getsize(book), cover=bool(cover), log=log,
+                expected_seconds=expected_seconds, actual_seconds=actual_seconds,
+                duration_basis='decoded_pcm' if mode == 'encode' else 'source_aac_container_timestamps',
+                chapter_titles=[str(chapter[2]).strip() for chapter in chapters])
     return book, cover, info
 
 
-def build(item, worker="local"):
+def build(item, worker="local", progress_callback=None):
     workdir = os.path.join(TMP, item["id"])
     remove_temp_dir(workdir)                    # leftovers from an earlier failed attempt
     os.makedirs(workdir)
     staged = staged_copy(item)                  # read from the staging SSD when stage.py already copied it
     source_item = dict(item, files=staged, source_names=item["files"]) if staged else item
-    book, cover, info = make_book(source_item, workdir)
+    book, cover, info = make_book(source_item, workdir, progress_callback)
+    emit_progress(progress_callback, 'DELIVERING_M4B', done_seconds=0, total_seconds=info['expected_seconds'],
+                  percent=0, estimate=False, step='Copying verified M4B into the final library',
+                  chapter_count=info['chapters'], final_path=os.path.join(item['out_dir'], item['out_name']))
     destination = deliver(book, cover, item, info["log"])
+    emit_progress(progress_callback, 'DELIVERING_M4B', done_seconds=info['expected_seconds'], total_seconds=info['expected_seconds'],
+                  percent=100, estimate=False, step='Library copy complete; awaiting final-path validation',
+                  chapter_count=info['chapters'], final_path=destination)
     info["worker"] = worker
     info["staged"] = bool(staged)
     remove_temp_dir(workdir)
